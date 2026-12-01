@@ -47,6 +47,13 @@ export interface TagConfig {
   display_name?: string;
   default?: unknown;
   required?: boolean;
+  /**
+   * "Table and field alias" for dimension / temporal-unit tags: the identifier
+   * Metabase writes into the SQL instead of the fully qualified column
+   * (`db`.`table`.`col`). Needed when the column comes from a subquery
+   * ({{#87-slug}}, CTE). "" removes an existing alias.
+   */
+  alias?: string;
 }
 
 /**
@@ -75,7 +82,163 @@ function applyTagConfigs(tags: Record<string, unknown>, tagConfigs: Record<strin
     if (config.required !== undefined) {
       tag["required"] = config.required;
     }
+    if (config.alias !== undefined) {
+      if (config.alias === "") {
+        delete tag["alias"];
+      } else {
+        tag["alias"] = config.alias;
+      }
+    }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Template tags & query parameters
+// ---------------------------------------------------------------------------
+
+/**
+ * Field id from a template-tag dimension in either format:
+ *   legacy  ["field", 7238, null]
+ *   pMBQL   ["field", {"lib/uuid": "…"}, 7238]   (what the v0.59 UI saves)
+ */
+export function dimensionFieldId(dimension: unknown): number | undefined {
+  if (!Array.isArray(dimension) || dimension[0] !== "field") return undefined;
+  if (typeof dimension[1] === "number") return dimension[1];
+  if (typeof dimension[2] === "number") return dimension[2];
+  return undefined;
+}
+
+/** A card's native template tags from the pMBQL stage or the legacy native object. */
+export function cardTemplateTags(card: MetabaseCard): Record<string, MetabaseTemplateTag> {
+  const nativeStage = card.dataset_query.stages?.find((st) => st["lib/type"] === "mbql.stage/native");
+  return (nativeStage?.["template-tags"] ?? card.dataset_query.native?.["template-tags"] ?? {}) as Record<
+    string,
+    MetabaseTemplateTag
+  >;
+}
+
+/** Template-tag name a parameter target points at: ["variable"|"dimension", ["template-tag", name]]. */
+function targetTagName(target: unknown): string | undefined {
+  if (!Array.isArray(target) || !Array.isArray(target[1])) return undefined;
+  const ref = target[1] as unknown[];
+  return ref[0] === "template-tag" && typeof ref[1] === "string" ? ref[1] : undefined;
+}
+
+/** Parameter type Metabase expects for a tag when the caller gives none. */
+function defaultParameterType(tag: MetabaseTemplateTag | undefined): string {
+  switch (tag?.type) {
+    case "number":
+      return "number/=";
+    case "date":
+      return "date/single";
+    case "temporal-unit":
+      return "temporal-unit";
+    case "dimension":
+      return tag["widget-type"] ?? "category";
+    default:
+      return "category";
+  }
+}
+
+const isFilterTag = (tag: MetabaseTemplateTag | undefined) => tag?.type === "dimension" || tag?.type === "temporal-unit";
+
+/**
+ * Builds the parameters array for POST /api/card/:id/query.
+ *
+ * Metabase v0.59 rejects parameters without an `id` (400 "missing required key").
+ * The id must be the card's parameter id (= template tag id), and Field Filter /
+ * time-grouping tags need a ["dimension", …] target instead of ["variable", …].
+ * Callers refer to a parameter by template-tag name (or by the card parameter's
+ * slug); everything else is resolved from the card.
+ */
+export function buildCardQueryParameters(
+  card: MetabaseCard,
+  parameters: MetabaseQueryParameter[],
+): Array<Record<string, unknown>> {
+  const tags = cardTemplateTags(card);
+  const cardParams = card.parameters ?? [];
+  return parameters.map((p) => {
+    const cardParam =
+      cardParams.find((cp) => targetTagName(cp.target) === p.name) ?? cardParams.find((cp) => cp.slug === p.name);
+    const tagName = (cardParam && targetTagName(cardParam.target)) ?? p.name;
+    const tag = tags[tagName];
+    if (!tag && !cardParam) {
+      const available = Object.values(tags)
+        .filter((t) => t.type !== "card" && t.type !== "snippet")
+        .map((t) => t.name);
+      throw new Error(
+        `Card ${card.id} has no parameter "${p.name}". Available: ${available.length > 0 ? available.join(", ") : "(none)"}`,
+      );
+    }
+    return {
+      id: cardParam?.id ?? tag?.id ?? tagName,
+      type: p.type ?? cardParam?.type ?? defaultParameterType(tag),
+      value: p.value,
+      target: cardParam?.target ?? [isFilterTag(tag) ? "dimension" : "variable", ["template-tag", tagName]],
+    };
+  });
+}
+
+/**
+ * Builds the POST /api/dataset (and /api/dataset/csv) body for ad-hoc native SQL.
+ *
+ * Template tags are derived from the SQL exactly as for saved cards, so
+ * {{#87-slug}} card/model references work. Plain variables get their type from
+ * the bound parameter's type (number/… → number, date/single → date), and
+ * tagConfigs can turn a tag into a Field Filter or time grouping (field_id,
+ * alias, widget_type). Every parameter gets id = tag name.
+ */
+export function buildAdHocNativeQuery(
+  databaseId: number,
+  sql: string,
+  parameters: MetabaseQueryParameter[] = [],
+  tagConfigs?: Record<string, TagConfig>,
+): Record<string, unknown> {
+  const tagTypes: Record<string, string> = {};
+  for (const p of parameters) {
+    if (p.type?.startsWith("number/")) tagTypes[p.name] = "number";
+    else if (p.type === "date/single") tagTypes[p.name] = "date";
+  }
+  const tags = buildTemplateTags(sql, tagTypes);
+  if (tagConfigs) applyTagConfigs(tags, tagConfigs);
+  const typedTags = tags as Record<string, MetabaseTemplateTag>;
+  for (const p of parameters) {
+    if (typedTags[p.name] === undefined) {
+      throw new Error(`Parameter "${p.name}" has no matching {{${p.name}}} placeholder in the SQL`);
+    }
+  }
+  return {
+    database: databaseId,
+    type: "native",
+    native: { query: sql, "template-tags": tags },
+    parameters: parameters.map((p) => {
+      const tag = typedTags[p.name];
+      return {
+        id: p.name,
+        type: p.type ?? defaultParameterType(tag),
+        value: p.value,
+        target: [isFilterTag(tag) ? "dimension" : "variable", ["template-tag", p.name]],
+      };
+    }),
+  };
+}
+
+/**
+ * Turns a Metabase error body into a readable message. Metabase uses several
+ * shapes: {message}, {error} (failed queries), {errors, specific-errors}
+ * (request validation). A bare "400 Bad Request" hides the actual cause.
+ */
+export function describeMetabaseError(body: unknown, status: number, statusText: string): string {
+  if (body && typeof body === "object") {
+    const b = body as Record<string, unknown>;
+    if (typeof b["message"] === "string" && b["message"]) return b["message"];
+    if (typeof b["error"] === "string" && b["error"]) return b["error"];
+    const parts: string[] = [];
+    if (b["errors"] !== undefined) parts.push(`errors: ${JSON.stringify(b["errors"])}`);
+    if (b["specific-errors"] !== undefined) parts.push(`specific-errors: ${JSON.stringify(b["specific-errors"])}`);
+    if (parts.length > 0) return `Metabase API error ${status}: ${parts.join("; ")}`;
+  }
+  return `Metabase API error ${status}: ${statusText}`;
 }
 
 /**
@@ -273,8 +436,7 @@ export class MetabaseClient {
         const text = await response.text();
         try {
           rawBody = JSON.parse(text);
-          const body = rawBody as { message?: string };
-          errorMessage = body.message ?? `Metabase API error ${response.status}: ${response.statusText}`;
+          errorMessage = describeMetabaseError(rawBody, response.status, response.statusText);
         } catch {
           rawBody = text;
           errorMessage = text.length > 0
@@ -399,16 +561,13 @@ export class MetabaseClient {
     cardId: number,
     parameters: MetabaseQueryParameter[] = [],
   ): Promise<MetabaseDatasetResponse> {
+    // v0.59 requires each parameter's id (and the right target/type), which
+    // live on the card — fetch it only when parameters are actually passed.
+    const wireParams = parameters.length > 0 ? buildCardQueryParameters(await this.getCard(cardId), parameters) : [];
     return this.request<MetabaseDatasetResponse>(`/api/card/${cardId}/query`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        parameters: parameters.map((p) => ({
-          type: p.type ?? "category",
-          value: p.value,
-          target: ["variable", ["template-tag", p.name]],
-        })),
-      }),
+      body: JSON.stringify({ parameters: wireParams }),
     });
   }
 
@@ -426,20 +585,13 @@ export class MetabaseClient {
     databaseId: number,
     sql: string,
     parameters: MetabaseQueryParameter[] = [],
+    tagConfigs?: Record<string, TagConfig>,
   ): Promise<MetabaseDatasetResponse> {
+    const resolved = tagConfigs ? await this.resolveWidgetTypes(tagConfigs) : undefined;
     return this.request<MetabaseDatasetResponse>("/api/dataset", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        database: databaseId,
-        type: "native",
-        native: { query: sql, template_tags: {} },
-        parameters: parameters.map((p) => ({
-          type: p.type ?? "category",
-          value: p.value,
-          target: ["variable", ["template-tag", p.name]],
-        })),
-      }),
+      body: JSON.stringify(buildAdHocNativeQuery(databaseId, sql, parameters, resolved)),
     });
   }
 
@@ -509,6 +661,16 @@ export class MetabaseClient {
 
     const resolved: Record<string, TagConfig> = {};
     for (const [tagName, config] of Object.entries(tagConfigs)) {
+      if (config.alias !== undefined && config.alias !== "") {
+        if (config.type !== "dimension" && config.type !== "temporal-unit") {
+          throw new Error(
+            `tag_configs.${tagName}: alias is only supported for type "dimension" (Field Filter) and "temporal-unit" (time grouping)`,
+          );
+        }
+        if (config.field_id === undefined) {
+          throw new Error(`tag_configs.${tagName}: alias requires field_id — the alias replaces the name of that field in the SQL`);
+        }
+      }
       // Time grouping tags ("temporal-unit") bind to a date/time column but have
       // no widget-type: the dashboard "Time grouping" widget picks the unit.
       if (config.type === "temporal-unit") {
@@ -1299,17 +1461,10 @@ export class MetabaseClient {
     databaseId: number,
     sql: string,
     parameters: MetabaseQueryParameter[] = [],
+    tagConfigs?: Record<string, TagConfig>,
   ): Promise<string> {
-    const queryBody = {
-      database: databaseId,
-      type: "native",
-      native: { query: sql, template_tags: {} },
-      parameters: parameters.map((p) => ({
-        type: p.type ?? "category",
-        value: p.value,
-        target: ["variable", ["template-tag", p.name]],
-      })),
-    };
+    const resolved = tagConfigs ? await this.resolveWidgetTypes(tagConfigs) : undefined;
+    const queryBody = buildAdHocNativeQuery(databaseId, sql, parameters, resolved);
 
     const url = `${this.baseUrl}/api/dataset/csv`;
     const body = `query=${encodeURIComponent(JSON.stringify(queryBody))}`;

@@ -81,12 +81,19 @@ export interface MetabaseTemplateTag {
   name: string;
   "display-name"?: string;
   type: string;                          // "text" | "number" | "date" | "dimension" | "card" | "snippet"
-  dimension?: [string, number, unknown]; // ["field", <field_id>, <options>] — dimension tags only
+  // Legacy ["field", <field_id>, <options>] or v0.59 pMBQL ["field", {"lib/uuid": …}, <field_id>]
+  dimension?: [string, unknown, unknown]; // dimension / temporal-unit tags only
   "widget-type"?: string;                // e.g. "string/=" — dimension tags only
   default?: unknown;
   required?: boolean;
   "card-id"?: number;                    // card-reference tags ({{#87-slug}}) only
   "snippet-name"?: string;               // snippet tags only
+  /**
+   * "Table and field alias" (dimension / temporal-unit tags): the SQL identifier
+   * Metabase emits instead of the fully qualified column name. Required when the
+   * column is selected from a subquery such as {{#87-slug}} or a CTE.
+   */
+  alias?: string;
 }
 
 /**
@@ -123,6 +130,28 @@ export interface MetabaseCard extends MetabaseCardListItem {
   };
   visualization_settings: Record<string, unknown>;
   result_metadata: unknown[] | null;
+  /**
+   * Card-level parameters (one per template tag). In v0.59 the parameter id is
+   * REQUIRED when running POST /api/card/:id/query with parameters; it equals
+   * the template tag's id.
+   */
+  parameters?: MetabaseCardParameter[];
+}
+
+/** A parameter of a saved question (card.parameters[]). */
+export interface MetabaseCardParameter {
+  id: string;
+  name?: string;
+  slug?: string;
+  type: string;
+  target?: unknown;
+  default?: unknown;
+  required?: boolean;
+  isMultiSelect?: boolean;
+  values_source_type?: string | null;
+  values_source_config?: Record<string, unknown>;
+  temporal_units?: string[];
+  [key: string]: unknown;
 }
 
 /**
@@ -170,6 +199,15 @@ export interface MetabaseDashboardParameter {
   default?: unknown;
   values_source_type?: "card" | "static-list" | "fields" | null;
   values_source_config?: Record<string, unknown>;
+  values_query_type?: string;
+  /** "Time grouping" filters only: units offered in the widget (all when absent). */
+  temporal_units?: string[];
+  required?: boolean;
+  isMultiSelect?: boolean;
+  /** IDs of other filters that narrow this filter's dropdown values (linked filters). */
+  filteringParameters?: string[];
+  sectionId?: string;
+  [key: string]: unknown;
 }
 
 /**
@@ -199,6 +237,8 @@ export interface MetabaseDashcard {
   action_id?: number | null;
   /** IDs of filters placed inside this card (v0.56+ "inline" dashcard filters). */
   inline_parameters?: string[] | null;
+  /** The saved question, hydrated by GET (read-only; never sent back). */
+  card?: { id?: number; name?: string; display?: string; visualization_settings?: Record<string, unknown> } | null;
 }
 
 /**
@@ -271,6 +311,9 @@ export interface MetabaseField {
   fk_target_field_id: number | null;
   has_field_values?: string | null; // "list" | "search" | "none" | null
   description?: string | null;
+  table_id?: number;
+  /** Hydrated by GET /api/field/:id. */
+  table?: { id?: number; name: string; schema?: string | null; db_id?: number };
 }
 
 /**
@@ -383,9 +426,12 @@ export interface MetabaseDatasetResponse {
  */
 export interface MetabaseQueryParameter {
   name: string;
-  value: string;
+  value: MetabaseParameterValue;
   type?: string;
 }
+
+/** A parameter value: scalar, or a list for multi-select / IN filters. */
+export type MetabaseParameterValue = string | number | boolean | Array<string | number | boolean>;
 
 // ---------------------------------------------------------------------------
 // Transforms (Metabase v0.57+; /api/transform, /api/transform-job, /api/transform-tag)

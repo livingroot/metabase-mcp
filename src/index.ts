@@ -17,13 +17,60 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
-import { MetabaseClient, MetabaseApiError, type MetabaseClientOptions } from "./client.js";
+import { MetabaseClient, MetabaseApiError, cardTemplateTags, dimensionFieldId, type MetabaseClientOptions } from "./client.js";
 import { WIDGET_TYPE_MATRIX_DOC } from "./widget-types.js";
-import type { MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob, MetabaseResultColumn } from "./types.js";
+import type { MetabaseDashboardParameter, MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob, MetabaseResultColumn } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Template-tag configuration shared by cards_create / cards_update / ad-hoc SQL tools.
+ */
+const tagConfigSchema = z.object({
+  type: z
+    .string()
+    .describe(
+      "Tag type: 'text' | 'date' | 'number' | 'dimension' (Field Filter, needs field_id) | 'temporal-unit' (time grouping, needs field_id; use the tag in both SELECT and GROUP BY)",
+    ),
+  field_id: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Field ID for 'dimension' / 'temporal-unit' tags — the column the filter or grouping is bound to"),
+  widget_type: z
+    .string()
+    .optional()
+    .describe(`Widget type for the dimension filter. Optional — when omitted it is auto-detected from the target field's type; when provided it is validated against the field before saving. Supported per field type: ${WIDGET_TYPE_MATRIX_DOC}. Requires field_id.`),
+  alias: z
+    .string()
+    .optional()
+    .describe(
+      "'Table and field alias' for 'dimension' / 'temporal-unit' tags: the identifier Metabase writes into the SQL instead of the fully qualified column (`db`.`table`.`col`). REQUIRED when the column comes from a subquery such as FROM {{#87-slug}} or a CTE — e.g. alias 'created' (or 't.created'). '' removes it. Requires field_id.",
+    ),
+  display_name: z.string().optional().describe("Override the display name shown in the filter UI"),
+  default: z
+    .unknown()
+    .optional()
+    .describe(
+      "Default value, e.g. \"week\" for a temporal-unit tag, \"past30days\" / \"thismonth\" / \"2026-01-01~2026-03-31\" for a date/all-options Field Filter, \"2026-01-01\" for a date tag, [\"RUB\"] for a text/dimension tag",
+    ),
+  required: z.boolean().optional().describe("Whether the parameter must have a value (requires a default)"),
+});
+
+/** A value bound to a query parameter: scalar, or a list for multi-select / IN filters. */
+const parameterValueSchema = z
+  .union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.array(z.union([z.string(), z.number(), z.boolean()])),
+  ])
+  .describe(
+    "Value to bind. Lists for multi-select / IN (e.g. [\"RUB\",\"USD\"]); a unit for time grouping (\"week\"); relative or range strings for date Field Filters (\"past30days\", \"2026-01-01~2026-03-31\").",
+  );
 
 /** Escapes characters that break Markdown table cells: pipes and newlines. */
 function escapeMd(value: string): string {
@@ -58,21 +105,22 @@ export function resolveParameterSlug(
   return slug;
 }
 
-function extractTemplateTags(card: MetabaseCard): Record<string, Record<string, unknown>> {
-  const nativeStage = card.dataset_query.stages?.find(
-    (s) => s["lib/type"] === "mbql.stage/native",
-  );
-  const rawTags =
-    nativeStage?.["template-tags"] ??
-    card.dataset_query.native?.["template-tags"] ??
-    {};
+function extractTemplateTags(
+  card: MetabaseCard,
+  fieldLabels?: Map<number, string>,
+): Record<string, Record<string, unknown>> {
   const result: Record<string, Record<string, unknown>> = {};
-  for (const [name, tag] of Object.entries(rawTags)) {
+  for (const [name, tag] of Object.entries(cardTemplateTags(card))) {
     const entry: Record<string, unknown> = { name: tag.name ?? name, type: tag.type };
     if (tag["display-name"] !== undefined) entry.display_name = tag["display-name"];
-    if (Array.isArray(tag.dimension) && typeof tag.dimension[1] === "number") {
-      entry.field_id = tag.dimension[1];
+    // Both the legacy ["field", id, opts] and the v0.59 UI's ["field", {opts}, id] forms
+    const fieldId = dimensionFieldId(tag.dimension);
+    if (fieldId !== undefined) {
+      entry.field_id = fieldId;
+      const label = fieldLabels?.get(fieldId);
+      if (label !== undefined) entry.field = label;
     }
+    if (tag.alias !== undefined) entry.alias = tag.alias;
     if (tag["widget-type"] !== undefined) entry.widget_type = tag["widget-type"];
     if (tag.default !== undefined) entry.default = tag.default;
     if (tag.required !== undefined) entry.required = tag.required;
@@ -81,6 +129,32 @@ function extractTemplateTags(card: MetabaseCard): Record<string, Record<string, 
     result[name] = entry;
   }
   return result;
+}
+
+/**
+ * Resolves "schema.table.column" labels for every field a card's template tags
+ * are bound to, so cards_get shows what a Field Filter / time grouping points at.
+ * Lookup failures are ignored (the numeric field_id is still shown).
+ */
+async function resolveTagFieldLabels(client: MetabaseClient, card: MetabaseCard): Promise<Map<number, string>> {
+  const ids = new Set<number>();
+  for (const tag of Object.values(cardTemplateTags(card))) {
+    const id = dimensionFieldId(tag.dimension);
+    if (id !== undefined) ids.add(id);
+  }
+  const labels = new Map<number, string>();
+  await Promise.all(
+    [...ids].map(async (id) => {
+      try {
+        const field = await client.getField(id);
+        const table = field.table ? `${field.table.schema ? `${field.table.schema}.` : ""}${field.table.name}.` : "";
+        labels.set(id, `${table}${field.name}`);
+      } catch {
+        /* keep numeric id only */
+      }
+    }),
+  );
+  return labels;
 }
 
 /**
@@ -194,10 +268,11 @@ function formatQueryResult(response: MetabaseDatasetResponse, maxRows: number): 
  * Renders a card (question or model) header, SQL and template tags as Markdown lines.
  * Shared by cards_get and models_get.
  */
-function formatCardDetail(card: MetabaseCard): string[] {
+function formatCardDetail(card: MetabaseCard, fieldLabels?: Map<number, string>): string[] {
   const lines: string[] = [
     `## ${escapeMd(card.name)} (id=${card.id})`,
     `**Type:** ${escapeMd(card.type ?? "question")}`,
+    `**Display:** ${escapeMd(card.display ?? "table")}`,
     `**Description:** ${escapeMd(card.description ?? "—")}`,
     `**Database ID:** ${card.database_id ?? "—"}`,
     `**Updated:** ${escapeMd(card.updated_at)}`,
@@ -227,7 +302,7 @@ function formatCardDetail(card: MetabaseCard): string[] {
     // FIX-04: surface the full template-tags configuration so agents can
     // see filter bindings (field_id, widget_type, defaults) without
     // reverse-engineering them from the SQL placeholders.
-    const tags = extractTemplateTags(card);
+    const tags = extractTemplateTags(card, fieldLabels);
     if (Object.keys(tags).length > 0) {
       const safeTags = JSON.stringify(tags, null, 2).replace(/```/g, "\\`\\`\\`");
       lines.push("");
@@ -241,6 +316,22 @@ function formatCardDetail(card: MetabaseCard): string[] {
     lines.push(
       `(Non-native card — dataset_query type: ${escapeMd(queryType)}. SQL not available; this server creates only native SQL cards.)`,
     );
+  }
+  // Card-level parameters: widget type, defaults, dropdown values source, multi-select.
+  if ((card.parameters ?? []).length > 0) {
+    lines.push("");
+    lines.push("**Parameters (filter widgets on the card):**");
+    lines.push("```json");
+    lines.push(JSON.stringify(card.parameters, null, 2).replace(/```/g, "\\`\\`\\`"));
+    lines.push("```");
+  }
+  const viz = card.visualization_settings ?? {};
+  if (Object.keys(viz).length > 0) {
+    lines.push("");
+    lines.push("**Visualization settings:**");
+    lines.push("```json");
+    lines.push(JSON.stringify(viz, null, 2).replace(/```/g, "\\`\\`\\`"));
+    lines.push("```");
   }
   return lines;
 }
@@ -265,6 +356,124 @@ function formatModelColumns(card: MetabaseCard): string {
   return `${header}\n${rows.join("\n")}`;
 }
 
+// ---------------------------------------------------------------------------
+// Dashboard filter helpers
+// ---------------------------------------------------------------------------
+
+/** Units the "Time grouping" (temporal-unit) dashboard filter can offer. */
+const TEMPORAL_UNITS = [
+  "minute", "hour", "day", "week", "month", "quarter", "year",
+  "minute-of-hour", "hour-of-day", "day-of-week", "day-of-month", "day-of-year",
+  "week-of-year", "month-of-year", "quarter-of-year",
+] as const;
+
+/** One-line summary of where a filter's dropdown values come from. */
+function describeValuesSource(p: MetabaseDashboardParameter): string {
+  // Time grouping and date filters have no dropdown values
+  if (p.type === "temporal-unit" || p.type.startsWith("date/")) return "—";
+  const cfg = (p.values_source_config ?? {}) as Record<string, unknown>;
+  if (p.values_source_type === "static-list") {
+    const values = Array.isArray(cfg["values"]) ? (cfg["values"] as unknown[]) : [];
+    const shown = values.slice(0, 8).map((v) => (Array.isArray(v) ? (v.length > 1 ? `${v[0]}=${v[1]}` : String(v[0])) : String(v)));
+    return `static list (${values.length}): ${shown.join(", ")}${values.length > 8 ? ", …" : ""}`;
+  }
+  if (p.values_source_type === "card") {
+    const vf = Array.isArray(cfg["value_field"]) ? (cfg["value_field"] as unknown[]) : [];
+    return `card ${String(cfg["card_id"] ?? "?")} · column ${vf.length > 1 ? String(vf[1]) : "?"}`;
+  }
+  return "connected fields";
+}
+
+/** Human-readable parameter_mapping target: template tag / field. */
+function describeMappingTarget(target: unknown): string {
+  if (!Array.isArray(target)) return JSON.stringify(target);
+  const [kind, ref] = target as [string, unknown];
+  if (Array.isArray(ref) && ref[0] === "template-tag") return `${kind} {{${String(ref[1])}}}`;
+  return `${kind} ${JSON.stringify(ref)}`;
+}
+
+/** Fields an agent may set on a dashboard filter (add / update). */
+interface FilterFieldInput {
+  name?: string;
+  type?: string;
+  slug?: string;
+  default?: unknown;
+  values_source_type?: "card" | "static-list" | "fields" | null;
+  values_source_config?: Record<string, unknown> | null;
+  temporal_units?: string[] | null;
+  required?: boolean;
+  is_multi_select?: boolean;
+}
+
+/**
+ * Applies add/update input onto a dashboard parameter (mutates and returns it).
+ * null clears default / values source / temporal_units. Validates the
+ * Time-grouping rules Metabase's UI enforces: temporal_units only on
+ * temporal-unit filters, default must be one of the allowed units, and
+ * required needs a default.
+ */
+function applyFilterFields(param: Record<string, unknown>, input: FilterFieldInput): Record<string, unknown> {
+  if (input.name !== undefined) param["name"] = input.name;
+  if (input.type !== undefined) param["type"] = input.type;
+  if (input.slug !== undefined) param["slug"] = input.slug;
+  if (param["type"] === "temporal-unit") {
+    param["sectionId"] = "temporal-unit";
+  } else if (param["sectionId"] === "temporal-unit") {
+    delete param["sectionId"];
+  }
+  if (input.default === null) delete param["default"];
+  else if (input.default !== undefined) param["default"] = input.default;
+  if (input.values_source_type === null || input.values_source_type === "fields") {
+    // "fields" = derive from the connected field: Metabase wants the keys absent (sending "fields" → 400)
+    delete param["values_source_type"];
+    delete param["values_source_config"];
+  } else if (input.values_source_type !== undefined) {
+    param["values_source_type"] = input.values_source_type;
+  }
+  if (input.values_source_config === null) delete param["values_source_config"];
+  else if (input.values_source_config !== undefined) param["values_source_config"] = input.values_source_config;
+  if (input.temporal_units === null) delete param["temporal_units"];
+  else if (input.temporal_units !== undefined) param["temporal_units"] = input.temporal_units;
+  if (input.required !== undefined) param["required"] = input.required;
+  if (input.is_multi_select !== undefined) param["isMultiSelect"] = input.is_multi_select;
+
+  if (param["type"] !== "temporal-unit" && param["temporal_units"] !== undefined) {
+    throw new Error("temporal_units is only valid for type 'temporal-unit' (Time grouping) filters");
+  }
+  const units = param["temporal_units"] as string[] | undefined;
+  if (units !== undefined) {
+    if (units.length === 0) throw new Error("temporal_units must list at least one unit (pass null to allow all)");
+    if (param["default"] !== undefined && !units.includes(String(param["default"]))) {
+      throw new Error(`default "${String(param["default"])}" is not one of temporal_units [${units.join(", ")}]`);
+    }
+  }
+  if (param["required"] === true && param["default"] === undefined) {
+    throw new Error("required filters need a default value");
+  }
+  return param;
+}
+
+/** Shallow merge where a null value deletes the key. */
+function mergeSettings(base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  return out;
+}
+
+/** zod fields shared by dashboards_add_filter and dashboards_update_filter. */
+const filterSettingsSchema = {
+  temporal_units: z
+    .array(z.enum(TEMPORAL_UNITS))
+    .nullable()
+    .optional()
+    .describe("Time grouping filters only: the units offered in the widget, e.g. [\"day\",\"week\",\"month\"]. The default must be one of them. null (update only) = allow all units."),
+  required: z.boolean().optional().describe("Always require a value (needs a default)."),
+  is_multi_select: z.boolean().optional().describe("Allow selecting several values (category/string filters). Default true in Metabase."),
+};
+
 export function createServer(credentials: MetabaseClientOptions = {}): McpServer {
   const server = new McpServer(
     { name: "metabase-mcp", version: "0.1.3" },
@@ -281,7 +490,8 @@ You are working with a Metabase instance via its REST API.
 
 - To create a filter with a dropdown list, use a Field Filter parameter on the card (SQL variable type "Field Filter", tag_config with field_id), not a plain Text/Number parameter. Field Filters let Metabase render a native dropdown populated from the field values.
 - \`values_source_type: card\` on a dashboard filter only works if the connected card uses a \`type: dimension\` (Field Filter) template tag. For plain \`text\`/\`number\`/\`date\` variables, Metabase silently ignores the card source and falls back to a plain text input.
-- A Field Filter is bound to exactly one physical column in one table. You cannot point a single Field Filter at a computed expression or a UNION across tables. For multi-table filtering, use separate Field Filters per table or a Metabase model with its own fields (see Models below).
+- A Field Filter (and a time-grouping tag) is bound to one physical column (field_id). Metabase writes it into the SQL as the fully qualified \`db\`.\`table\`.\`column\`, which FAILS when the query reads from a subquery — \`FROM {{#87-slug}}\`, a CTE or a derived table ("Unknown identifier"). Fix: set tag_config \`alias\` to the column name as visible in your query (e.g. \`alias: "created"\`), the UI's "Table and field alias". Do not work around it by aliasing the subquery with the full table name.
+- A Field Filter cannot point at a computed expression; filter on a real column (with alias) or expose the expression as a model column.
 - \`dashboards_connect_filter\` auto-detects whether to use \`target_type='dimension'\` or \`'variable'\` by reading the card's template tag. You do not need to pass \`target_type\` explicitly unless you want to override this detection.
 - Always link dashboard filter widgets to card parameters after adding them; an unlinked filter has no effect.
 - Use "question" cards (GUI-based) for simple aggregations and "native" cards for complex SQL. Mixing both on one dashboard is fine.
@@ -289,12 +499,15 @@ You are working with a Metabase instance via its REST API.
 
 ## Time grouping & date filters (native SQL)
 
-- Time grouping ("Group by day/week/month") in SQL: newer Metabase docs describe \`{{mb.time_grouping("unit", "table.column")}}\` (the server parses it into a \`temporal-unit\` tag), but on this instance (v0.59 + ClickHouse) such cards fail with HTTP 400 — UNVERIFIED, do not rely on it. What runs: a \`{{unit}}\` tag with tag_config \`{type: "temporal-unit", field_id: <date column>}\` used in SELECT and GROUP BY; on the card page it shows as a text input, so check grouping on the dashboard.
-- Connect it with a dashboard filter of \`type: "temporal-unit"\` ("Time grouping" widget); \`dashboards_connect_filter\` maps it as \`dimension\` automatically. With no value selected Metabase groups by raw (untruncated) timestamps — set a \`default\` (e.g. "week") on the filter.
-- For a date range prefer ONE Field Filter (\`type: dimension\`, field_id of the date column, widget_type \`date/all-options\`) used as \`WHERE {{date}}\` over two plain \`date\` variables. Field Filters need the table to be synced into Metabase metadata first — a freshly created table has no field_id until Admin → Databases → Sync.
+- \`{{mb.time_grouping("unit", "table.column")}}\` does NOT work on this instance (v0.59 + ClickHouse): cards using it fail with HTTP 400. Do not use it.
+- Time grouping that works: a \`{{unit}}\` tag with tag_config \`{type: "temporal-unit", field_id: <date column>, default: "week"}\` (+ \`alias\` when selecting from \`{{#card}}\`), used as \`SELECT {{unit}} AS period … GROUP BY period\`. On the card page it shows as a text input; the dashboard widget is the real switch.
+- Connect it with a dashboard filter of \`type: "temporal-unit"\` ("Time grouping" widget); \`dashboards_connect_filter\` maps it as \`dimension\` automatically. With no value selected Metabase groups by raw (untruncated) timestamps — set a \`default\` (e.g. "week"). Limit the offered units with \`temporal_units: ["day","week","month"]\` (the default must be one of them).
+- For a date range use ONE Field Filter (\`type: dimension\`, field_id of the date column, widget_type \`date/all-options\`, + \`alias\` over \`{{#card}}\`) used as \`WHERE {{date}}\`, not two plain \`date\` variables. Relative defaults work there: \`"past30days"\`, \`"thismonth"\`, \`"past3months~"\`, ranges \`"2026-01-01~2026-03-31"\` — on the tag default and on the dashboard filter default. Plain \`date\` variables only take a fixed date. Field Filters need the table synced into Metabase metadata — a freshly created table has no field_id until Admin → Databases → Sync.
+- Test filters before saving: \`queries_execute_sql\` accepts \`{{#card}}\` references, parameters and the same tag_configs; \`cards_execute\` takes parameters by template-tag name.
 - Charts over a time grouping: set visualization_settings \`graph.dimensions\` [period, series], \`graph.metrics\`, and \`graph.x_axis.scale: "timeseries"\` so the X axis is temporal, not categorical.
 - Dashboard filter slugs must be unique per dashboard. Names without Latin letters (e.g. Cyrillic) get their slug from parameter_id; pass \`slug\` explicitly if you need a specific URL key.
-- This server cannot delete dashboard filters or tabs, and cannot remove stale parameter_mappings from a dashcard. Plan filters before adding them; leftover ones must be removed in the Metabase UI.
+- Dashboard filters: \`dashboards_add_filter\` (re-adding an existing parameter_id replaces it), \`dashboards_update_filter\` (partial change: default, values source, time-grouping units…), \`dashboards_remove_filter\` (also removes its card connections), \`dashboards_get\` shows every filter's default, values source and connections. Re-connecting a filter to the same card replaces its mapping. This server cannot delete tabs.
+- Dashcard display settings: \`dashboards_get\` lists per-dashcard overrides and text/link content; change them with \`dashboards_update_card\` visualization_settings. The question's own chart settings are in \`cards_get\` / \`cards_update\`.
 
 ## ClickHouse SQL gotchas
 
@@ -620,7 +833,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "queries_execute_sql",
     {
-      description: "Execute raw SQL against a database and return results as a Markdown table. Defaults to 50 rows; pass max_rows to adjust. Use queries_export for result sets exceeding 2,000 rows.",
+      description: "Execute raw SQL against a database and return results as a Markdown table. Defaults to 50 rows; pass max_rows to adjust. Use queries_export for result sets exceeding 2,000 rows. Supports {{#<card_id>-<slug>}} references to saved questions/models (as a subquery), {{variables}} bound via parameters, and Field Filters / time grouping via tag_configs.",
       inputSchema: {
         database_id: z.number().int().positive().describe("Metabase database ID"),
         sql: z.string().describe("SQL query to execute"),
@@ -637,23 +850,29 @@ You are working with a Metabase instance via its REST API.
               name: z
                 .string()
                 .describe("Template tag name matching {{name}} in SQL"),
-              value: z.string().describe("Value to bind to this tag"),
+              value: parameterValueSchema,
               type: z
                 .string()
                 .optional()
                 .describe(
-                  "Metabase param type, e.g. 'category', 'date/single', 'number/='. Defaults to 'category'.",
+                  "Metabase param type, e.g. 'category', 'date/single', 'number/=', 'date/all-options', 'temporal-unit'. Usually omit it: it is inferred from the tag (and, for saved cards, from the card's own parameter).",
                 ),
             }),
           )
           .optional()
           .describe("Filter parameters for {{template_tag}} placeholders in SQL"),
+        tag_configs: z
+          .record(z.string(), tagConfigSchema)
+          .optional()
+          .describe(
+            "Optional template-tag configuration, same as cards_create — e.g. turn {{date}} into a Field Filter {type:'dimension', field_id, widget_type:'date/all-options', alias:'created'} or {{unit}} into a time grouping {type:'temporal-unit', field_id, alias}. Lets you test a filter before saving it on a card.",
+          ),
       },
     },
-    async ({ database_id, sql, max_rows, parameters }) => {
+    async ({ database_id, sql, max_rows, parameters, tag_configs }) => {
       try {
         const client = new MetabaseClient(credentials);
-        const response = await client.executeSQL(database_id, sql, parameters);
+        const response = await client.executeSQL(database_id, sql, parameters, tag_configs);
         // Guard for Metabase query failures (bad SQL, missing table, permission denied)
         if (response.status === "failed") {
           return {
@@ -696,7 +915,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "cards_execute",
     {
-      description: "Run a saved Metabase question (card) by ID and return results as a Markdown table. Defaults to 50 rows; pass max_rows to adjust. Only native SQL cards are fully supported.",
+      description: "Run a saved Metabase question (card) by ID and return results as a Markdown table. Defaults to 50 rows; pass max_rows to adjust. Pass parameters by template-tag name (see cards_get); id, type and target (variable vs dimension) are taken from the card, and tags you omit use their saved defaults. Only native SQL cards are fully supported.",
       inputSchema: {
         card_id: z.number().int().positive().describe("Metabase saved question (card) ID"),
         max_rows: z
@@ -712,12 +931,12 @@ You are working with a Metabase instance via its REST API.
               name: z
                 .string()
                 .describe("Template tag name matching {{name}} in the saved question SQL"),
-              value: z.string().describe("Value to bind to this tag"),
+              value: parameterValueSchema,
               type: z
                 .string()
                 .optional()
                 .describe(
-                  "Metabase param type, e.g. 'category', 'date/single', 'number/='. Defaults to 'category'.",
+                  "Metabase param type, e.g. 'category', 'date/single', 'number/=', 'date/all-options', 'temporal-unit'. Usually omit it: it is inferred from the tag (and, for saved cards, from the card's own parameter).",
                 ),
             }),
           )
@@ -793,23 +1012,29 @@ You are working with a Metabase instance via its REST API.
               name: z
                 .string()
                 .describe("Template tag name matching {{name}} in SQL"),
-              value: z.string().describe("Value to bind to this tag"),
+              value: parameterValueSchema,
               type: z
                 .string()
                 .optional()
                 .describe(
-                  "Metabase param type, e.g. 'category', 'date/single', 'number/='. Defaults to 'category'.",
+                  "Metabase param type, e.g. 'category', 'date/single', 'number/=', 'date/all-options', 'temporal-unit'. Usually omit it: it is inferred from the tag (and, for saved cards, from the card's own parameter).",
                 ),
             }),
           )
           .optional()
           .describe("Filter parameters for {{template_tag}} placeholders in SQL"),
+        tag_configs: z
+          .record(z.string(), tagConfigSchema)
+          .optional()
+          .describe(
+            "Optional template-tag configuration, same as cards_create — e.g. turn {{date}} into a Field Filter {type:'dimension', field_id, widget_type:'date/all-options', alias:'created'} or {{unit}} into a time grouping {type:'temporal-unit', field_id, alias}. Lets you test a filter before saving it on a card.",
+          ),
       },
     },
-    async ({ database_id, sql, parameters }) => {
+    async ({ database_id, sql, parameters, tag_configs }) => {
       try {
         const client = new MetabaseClient(credentials);
-        const csv = await client.exportCSV(database_id, sql, parameters);
+        const csv = await client.exportCSV(database_id, sql, parameters, tag_configs);
         return { content: [{ type: "text", text: csv }] };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -945,7 +1170,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "cards_get",
     {
-      description: "Retrieve the full saved question including its SQL query definition and template-tags configuration (name, type, field_id, widget_type, default, required) as structured JSON. Returns SQL in a fenced code block for native SQL cards.",
+      description: "Retrieve the full saved question: SQL, template tags (type, bound field_id + 'schema.table.column', alias, widget_type, default, required), card parameters (dropdown values source, defaults, multi-select), display type and visualization settings.",
       inputSchema: {
         card_id: z
           .number()
@@ -958,7 +1183,7 @@ You are working with a Metabase instance via its REST API.
       try {
         const client = new MetabaseClient(credentials);
         const card: MetabaseCard = await client.getCard(card_id);
-        const text = formatCardDetail(card).join("\n");
+        const text = formatCardDetail(card, await resolveTagFieldLabels(client, card)).join("\n");
         return { content: [{ type: "text", text }] };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1010,14 +1235,7 @@ You are working with a Metabase instance via its REST API.
         tag_configs: z
           .record(
             z.string(),
-            z.object({
-              type: z.string().describe("Tag type: 'text' | 'date' | 'number' | 'dimension' | 'temporal-unit' (time grouping: declared automatically by {{mb.time_grouping(\"tag\", \"table.column\")}} in SQL — use it in both SELECT and GROUP BY; no field_id needed)"),
-              field_id: z.number().int().positive().optional().describe("Field ID for dimension tags — sets the dimension and widget-type fields required by Metabase"),
-              widget_type: z.string().optional().describe(`Widget type for the dimension filter. Optional — when omitted it is auto-detected from the target field's type; when provided it is validated against the field before saving. Supported per field type: ${WIDGET_TYPE_MATRIX_DOC}. Requires field_id.`),
-              display_name: z.string().optional().describe("Override the display name shown in the filter UI"),
-              default: z.unknown().optional().describe("Default value for the tag, e.g. \"week\" for a temporal-unit tag, \"2026-01-01\" for a date tag, [\"RUB\"] for a text/dimension tag"),
-              required: z.boolean().optional().describe("Whether the parameter must have a value (requires a default)"),
-            }),
+            tagConfigSchema,
           )
           .optional()
           .describe(
@@ -1091,14 +1309,7 @@ You are working with a Metabase instance via its REST API.
         tag_configs: z
           .record(
             z.string(),
-            z.object({
-              type: z.string().describe("Tag type: 'text' | 'date' | 'number' | 'dimension' | 'temporal-unit' (time grouping: declared automatically by {{mb.time_grouping(\"tag\", \"table.column\")}} in SQL — use it in both SELECT and GROUP BY; no field_id needed)"),
-              field_id: z.number().int().positive().optional().describe("Field ID for dimension tags — sets the dimension and widget-type fields required by Metabase"),
-              widget_type: z.string().optional().describe(`Widget type for the dimension filter. Optional — when omitted it is auto-detected from the target field's type; when provided it is validated against the field before saving. Supported per field type: ${WIDGET_TYPE_MATRIX_DOC}. Requires field_id.`),
-              display_name: z.string().optional().describe("Override the display name shown in the filter UI"),
-              default: z.unknown().optional().describe("Default value for the tag, e.g. \"week\" for a temporal-unit tag, \"2026-01-01\" for a date tag, [\"RUB\"] for a text/dimension tag"),
-              required: z.boolean().optional().describe("Whether the parameter must have a value (requires a default)"),
-            }),
+            tagConfigSchema,
           )
           .optional()
           .describe(
@@ -1290,18 +1501,36 @@ You are working with a Metabase instance via its REST API.
           `## ${escapeMd(dashboard.name)} (id=${dashboard.id})`,
           `**Description:** ${escapeMd(dashboard.description ?? "—")}`,
           `**Updated:** ${escapeMd(dashboard.updated_at)}`,
-          "",
-          "### Filter Parameters",
         ];
+        const tabs = dashboard.tabs ?? [];
+        if (tabs.length > 0) {
+          lines.push(`**Tabs:** ${tabs.map((tb) => `${tb.id} "${escapeMd(tb.name)}"`).join(", ")}`);
+        }
+        lines.push("", "### Filter Parameters");
 
         if (dashboard.parameters.length === 0) {
           lines.push("(none)");
         } else {
-          lines.push("| Parameter ID | Name | Type | Slug |");
-          lines.push("|-------------|------|------|------|");
+          // Which dashcards each filter is wired to, and through which tag/field
+          const connections = new Map<string, string[]>();
+          for (const dc of dashboard.dashcards) {
+            for (const m of dc.parameter_mappings ?? []) {
+              const list = connections.get(m.parameter_id) ?? [];
+              list.push(`${dc.id} → ${describeMappingTarget(m.target)}`);
+              connections.set(m.parameter_id, list);
+            }
+          }
+          lines.push("| Parameter ID | Name | Type | Slug | Default | Values source | Options | Connected dashcards |");
+          lines.push("|-------------|------|------|------|---------|---------------|---------|---------------------|");
           for (const p of dashboard.parameters) {
+            const options: string[] = [];
+            if (p.required) options.push("required");
+            if (p.isMultiSelect === false) options.push("single-select");
+            if (p.temporal_units) options.push(`units: ${p.temporal_units.join("/")}`);
+            if ((p.filteringParameters ?? []).length > 0) options.push(`linked to: ${p.filteringParameters!.join(", ")}`);
+            const connected = connections.get(p.id) ?? [];
             lines.push(
-              `| ${escapeMd(p.id)} | ${escapeMd(p.name)} | ${escapeMd(p.type)} | ${escapeMd(p.slug)} |`,
+              `| ${escapeMd(p.id)} | ${escapeMd(p.name)} | ${escapeMd(p.type)} | ${escapeMd(p.slug)} | ${escapeMd(p.default === undefined ? "—" : JSON.stringify(p.default))} | ${escapeMd(describeValuesSource(p))} | ${escapeMd(options.join(", ") || "—")} | ${escapeMd(connected.length > 0 ? connected.join("; ") : "NOT CONNECTED")} |`,
             );
           }
         }
@@ -1314,14 +1543,31 @@ You are working with a Metabase instance via its REST API.
         } else {
           // "Dashcard ID" = placement id; "Card ID" = saved question id (Pitfall 1)
           // card_id is null for virtual cards (text, heading, link, iframe) — show their kind
-          lines.push("| Dashcard ID | Card ID | Tab ID | Row | Col | Width | Height |");
-          lines.push("|------------|---------|--------|-----|-----|-------|--------|");
+          lines.push("| Dashcard ID | Card ID | Card | Display | Tab ID | Row | Col | Width | Height |");
+          lines.push("|------------|---------|------|---------|--------|-----|-----|-------|--------|");
           for (const dc of dashboard.dashcards) {
             const virtualDisplay = (dc.visualization_settings?.["virtual_card"] as { display?: string } | undefined)?.display;
             const cardCell = dc.card_id ?? `(${virtualDisplay ?? "empty virtual card"})`;
+            const display = dc.card_id === null ? (virtualDisplay ?? "—") : (dc.card?.display ?? "—");
             lines.push(
-              `| ${dc.id} | ${cardCell} | ${dc.dashboard_tab_id ?? "—"} | ${dc.row} | ${dc.col} | ${dc.size_x} | ${dc.size_y} |`,
+              `| ${dc.id} | ${cardCell} | ${escapeMd(dc.card?.name ?? "—")} | ${escapeMd(display)} | ${dc.dashboard_tab_id ?? "—"} | ${dc.row} | ${dc.col} | ${dc.size_x} | ${dc.size_y} |`,
             );
+          }
+
+          // Dashcard-level visualization settings: text/link content of virtual
+          // cards and per-dashboard overrides (title, colors, goal…) of questions.
+          const withSettings = dashboard.dashcards.filter(
+            (dc) => dc.card_id === null || Object.keys(dc.visualization_settings ?? {}).length > 0,
+          );
+          if (withSettings.length > 0) {
+            lines.push("", "### Dashcard visualization settings");
+            lines.push("Per-dashboard overrides (for questions) and content (for text/heading/link cards). The question's own settings are in cards_get.");
+            for (const dc of withSettings) {
+              const vs = { ...(dc.visualization_settings ?? {}) };
+              delete vs["virtual_card"];
+              const label = dc.card_id === null ? `(${(dc.visualization_settings?.["virtual_card"] as { display?: string } | undefined)?.display ?? "empty virtual card"})` : `card ${dc.card_id}`;
+              lines.push(`- dashcard ${dc.id} ${label}: \`${JSON.stringify(vs)}\``);
+            }
           }
         }
 
@@ -1685,7 +1931,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "dashboards_update_card",
     {
-      description: "Reposition, resize, or move a card between tabs on a dashboard. Identified by its dashcard placement ID. Other cards on the dashboard are preserved.",
+      description: "Reposition, resize, or move a card between tabs on a dashboard, and/or change its dashcard-level visualization settings. Identified by its dashcard placement ID. Other cards on the dashboard are preserved.",
       inputSchema: {
         dashboard_id: z.number().int().positive().describe("Dashboard ID"),
         dashcard_id: z.number().int().positive().describe("Dashcard placement ID to reposition/resize (NOT the card_id)"),
@@ -1694,9 +1940,13 @@ You are working with a Metabase instance via its REST API.
         size_x: z.number().int().min(1).max(24).optional().describe("New width in grid units"),
         size_y: z.number().int().min(1).optional().describe("New height in grid units"),
         tab_id: z.number().int().positive().optional().describe("Move the card to this tab ID. Only relevant when the dashboard has tabs."),
+        visualization_settings: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe("Shallow-merged into this dashcard's own visualization settings (current values: dashboards_get). For questions these override the card's settings on this dashboard only, e.g. {\"card.title\": \"Выручка\", \"progress.goal\": 1000000}. For text/heading cards: {\"text\": \"new markdown\"}; link cards: {\"link\": {\"url\": \"https://…\"}}. A key set to null is removed. To change the question itself use cards_update."),
       },
     },
-    async ({ dashboard_id, dashcard_id, row, col, size_x, size_y, tab_id }) => {
+    async ({ dashboard_id, dashcard_id, row, col, size_x, size_y, tab_id, visualization_settings }) => {
       try {
         const client = new MetabaseClient(credentials);
         // Step 1: fetch current dashboard state (read-modify-write — Pitfall 2)
@@ -1727,13 +1977,16 @@ You are working with a Metabase instance via its REST API.
                 size_x: size_x ?? dc.size_x,
                 size_y: size_y ?? dc.size_y,
                 dashboard_tab_id: tab_id !== undefined ? tab_id : (dc.dashboard_tab_id ?? null),
+                ...(visualization_settings !== undefined
+                  ? { visualization_settings: mergeSettings(dc.visualization_settings ?? {}, visualization_settings) }
+                  : {}),
               }
             : dc,
         );
         // Step 4: PUT full replacement — preserve tabs (ordered_tabs must include current tabs)
         await client.updateDashboardCards(dashboard_id, fullCardsArray, dashboard.tabs ?? []);
         return {
-          content: [{ type: "text", text: "Card repositioned." }],
+          content: [{ type: "text", text: visualization_settings !== undefined ? "Dashcard updated." : "Card repositioned." }],
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1753,7 +2006,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "dashboards_add_filter",
     {
-      description: "Add a filter parameter to a dashboard. Provide a unique parameter_id string; reuse the same parameter_id in dashboards_connect_filter to wire it to a card. Use values_source_type to control the dropdown source: 'static-list' for a fixed list, 'card' for values from a saved question, 'fields' for values from connected fields (requires a dimension tag_config on the card).",
+      description: "Add a filter parameter to a dashboard. Provide a unique parameter_id string; reuse the same parameter_id in dashboards_connect_filter to wire it to a card. Use values_source_type to control the dropdown source: 'static-list' for a fixed list, 'card' for values from a saved question, 'fields' for values from connected fields (requires a dimension tag_config on the card). If parameter_id already exists the filter is REPLACED entirely (its connections stay) — to change only some settings use dashboards_update_filter.",
       inputSchema: {
         dashboard_id: z.number().int().positive().describe("Dashboard ID"),
         parameter_id: z
@@ -1812,9 +2065,10 @@ You are working with a Metabase instance via its REST API.
           .describe(
             "Config for the values source. For 'static-list': {\"values\": [[\"opt1\"], [\"opt2\"]]}. For 'card': {\"card_id\": 123, \"value_field\": [\"field\", <field_id>, null]}. For 'fields': {} or omit.",
           ),
+        ...filterSettingsSchema,
       },
     },
-    async ({ dashboard_id, parameter_id, name, type, slug: slugInput, default: defaultValue, values_source_type, values_source_config }) => {
+    async ({ dashboard_id, parameter_id, name, type, slug: slugInput, default: defaultValue, values_source_type, values_source_config, temporal_units, required, is_multi_select }) => {
       try {
         const client = new MetabaseClient(credentials);
         // Step 1: fetch current dashboard state (read-modify-write pattern)
@@ -1826,22 +2080,19 @@ You are working with a Metabase instance via its REST API.
           parameter_id,
           dashboard.parameters.filter((p) => p.id !== parameter_id).map((p) => p.slug),
         );
-        const newParam: Record<string, unknown> = { id: parameter_id, name, type, slug };
-        if (type === "temporal-unit") {
-          newParam["sectionId"] = "temporal-unit";
-        }
-        if (defaultValue !== undefined) {
-          newParam["default"] = defaultValue;
-        }
-        // "fields" means "auto-derive from connected dimension field" — omit the field and
-        // Metabase will populate values from the connected field automatically. Sending
-        // "fields" as the API value causes a 400 response in Metabase v0.59.
-        if (values_source_type !== undefined && values_source_type !== "fields") {
-          newParam["values_source_type"] = values_source_type;
-        }
-        if (values_source_config !== undefined) {
-          newParam["values_source_config"] = values_source_config;
-        }
+        // "fields" (derive values from the connected field) is expressed by OMITTING
+        // values_source_type — sending "fields" causes a 400 in Metabase v0.59.
+        const newParam = applyFilterFields(
+          { id: parameter_id, name, type, slug },
+          {
+            default: defaultValue,
+            values_source_type,
+            values_source_config,
+            temporal_units: temporal_units ?? undefined,
+            required,
+            is_multi_select,
+          },
+        );
         // Step 3: PUT with existing parameters preserved, replacing any existing entry
         // with the same parameter_id (upsert semantics). This supports editing a filter:
         // calling dashboards_add_filter again with the same parameter_id updates it
@@ -1869,6 +2120,120 @@ You are working with a Metabase instance via its REST API.
           isError: true,
           content: [{ type: "text", text: `dashboards_add_filter error: ${msg}` }],
         };
+      }
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // Tool: dashboards_update_filter
+  // -------------------------------------------------------------------------
+  // Partial update of an existing dashboard filter. Connections (parameter_mappings)
+  // are untouched — use dashboards_connect_filter / dashboards_remove_filter for those.
+
+  server.registerTool(
+    "dashboards_update_filter",
+    {
+      description: "Change settings of an existing dashboard filter: name, type, slug, default, dropdown values source, time-grouping units, required, multi-select. Only the fields you pass change; null clears default / values_source_type / values_source_config / temporal_units. Connections to cards are kept.",
+      inputSchema: {
+        dashboard_id: z.number().int().positive().describe("Dashboard ID"),
+        parameter_id: z.string().min(1).describe("ID of the filter to change (see dashboards_get)"),
+        name: z.string().min(1).optional().describe("New display name"),
+        type: z.string().min(1).optional().describe("New filter type, e.g. 'string/=', 'date/all-options', 'temporal-unit' (same values as dashboards_add_filter)"),
+        slug: z.string().regex(/^[a-z0-9_]+$/).optional().describe("New URL slug (must stay unique on the dashboard)"),
+        default: z.unknown().optional().describe("New default value (e.g. \"week\", \"past30days\", [\"RUB\"]); null removes the default"),
+        values_source_type: z.enum(["card", "static-list", "fields"]).nullable().optional().describe("Dropdown values source; 'fields' or null = derive from the connected field"),
+        values_source_config: z.record(z.string(), z.unknown()).nullable().optional().describe("Config for the values source (see dashboards_add_filter)"),
+        ...filterSettingsSchema,
+      },
+    },
+    async ({ dashboard_id, parameter_id, name, type, slug, default: defaultValue, values_source_type, values_source_config, temporal_units, required, is_multi_select }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const dashboard = await client.getDashboard(dashboard_id);
+        const existing = dashboard.parameters.find((p) => p.id === parameter_id);
+        if (!existing) {
+          throw new Error(`parameter_id '${parameter_id}' not found on dashboard ${dashboard_id}. Existing: ${dashboard.parameters.map((p) => p.id).join(", ") || "(none)"}`);
+        }
+        if (slug !== undefined && dashboard.parameters.some((p) => p.id !== parameter_id && p.slug === slug)) {
+          throw new Error(`slug '${slug}' is already used by another filter on dashboard ${dashboard_id}`);
+        }
+        const updated = applyFilterFields(
+          { ...existing },
+          { name, type, slug, default: defaultValue, values_source_type, values_source_config, temporal_units, required, is_multi_select },
+        );
+        await client.updateDashboard(dashboard_id, {
+          parameters: dashboard.parameters.map((p) =>
+            p.id === parameter_id ? (updated as unknown as MetabaseDashboardParameter) : p,
+          ),
+          tabs: dashboard.tabs,
+        });
+        return {
+          content: [{ type: "text", text: `Filter '${parameter_id}' updated: ${JSON.stringify(updated)}` }],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `dashboards_update_filter error: ${msg}` }] };
+      }
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // Tool: dashboards_remove_filter
+  // -------------------------------------------------------------------------
+  // Removes a dashboard filter together with every dashcard parameter_mapping
+  // that points at it and any linked-filter reference (filteringParameters).
+  // Mappings are stripped first so no dashcard is ever left pointing at a
+  // filter that no longer exists.
+
+  server.registerTool(
+    "dashboards_remove_filter",
+    {
+      description: "Delete a filter from a dashboard, including its connections to all cards and references from linked filters. Cards and other filters are untouched.",
+      inputSchema: {
+        dashboard_id: z.number().int().positive().describe("Dashboard ID"),
+        parameter_id: z.string().min(1).describe("ID of the filter to delete (see dashboards_get)"),
+      },
+    },
+    async ({ dashboard_id, parameter_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const dashboard = await client.getDashboard(dashboard_id);
+        const target = dashboard.parameters.find((p) => p.id === parameter_id);
+        if (!target) {
+          throw new Error(`parameter_id '${parameter_id}' not found on dashboard ${dashboard_id}. Existing: ${dashboard.parameters.map((p) => p.id).join(", ") || "(none)"}`);
+        }
+        // 1. strip mappings (only when some dashcard references the filter)
+        let removedMappings = 0;
+        const dashcards = dashboard.dashcards.map((dc) => {
+          const kept = (dc.parameter_mappings ?? []).filter((m) => m.parameter_id !== parameter_id);
+          removedMappings += (dc.parameter_mappings ?? []).length - kept.length;
+          const inline = dc.inline_parameters?.filter((id) => id !== parameter_id);
+          return { ...dc, parameter_mappings: kept, ...(dc.inline_parameters ? { inline_parameters: inline } : {}) };
+        });
+        const inlineChanged = dashboard.dashcards.some((dc) => (dc.inline_parameters ?? []).includes(parameter_id));
+        if (removedMappings > 0 || inlineChanged) {
+          await client.updateDashboardCards(dashboard_id, dashcards, dashboard.tabs ?? []);
+        }
+        // 2. drop the parameter and references from linked filters
+        const remaining = dashboard.parameters
+          .filter((p) => p.id !== parameter_id)
+          .map((p) =>
+            (p.filteringParameters ?? []).includes(parameter_id)
+              ? { ...p, filteringParameters: p.filteringParameters!.filter((id) => id !== parameter_id) }
+              : p,
+          );
+        await client.updateDashboard(dashboard_id, { parameters: remaining, tabs: dashboard.tabs });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Filter '${parameter_id}' ("${target.name}") removed from dashboard ${dashboard_id}; ${removedMappings} card connection(s) removed.`,
+            },
+          ],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `dashboards_remove_filter error: ${msg}` }] };
       }
     },
   );
@@ -2078,7 +2443,7 @@ You are working with a Metabase instance via its REST API.
       try {
         const client = new MetabaseClient(credentials);
         const model = await client.getModel(model_id);
-        const text = [...formatCardDetail(model), "", "**Columns:**", "", formatModelColumns(model)].join("\n");
+        const text = [...formatCardDetail(model, await resolveTagFieldLabels(client, model)), "", "**Columns:**", "", formatModelColumns(model)].join("\n");
         return { content: [{ type: "text", text }] };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
