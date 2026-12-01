@@ -187,8 +187,18 @@ export interface MetabaseDashcard {
   parameter_mappings: MetabaseParameterMapping[];
   /** Tab this card belongs to — null/absent when dashboard has no tabs. */
   dashboard_tab_id?: number | null;
+  /**
+   * Dashcard-level settings. For virtual cards (card_id: null — text, heading,
+   * link, iframe, placeholder) this holds ALL of the card's content:
+   * virtual_card.display plus `text` / `link` / `iframe`. Dropping it on a PUT
+   * blanks the card.
+   */
   visualization_settings?: Record<string, unknown>;
   series?: unknown[];
+  /** Action button cards only. */
+  action_id?: number | null;
+  /** IDs of filters placed inside this card (v0.56+ "inline" dashcard filters). */
+  inline_parameters?: string[] | null;
 }
 
 /**

@@ -127,6 +127,67 @@ function buildTemplateTags(sql: string, tagTypes?: Record<string, string>): Reco
 }
 
 // ---------------------------------------------------------------------------
+// Dashcard serialization
+// ---------------------------------------------------------------------------
+
+/**
+ * A dashcard as sent in a dashboard PUT. Existing dashcards should be passed
+ * as the object read from GET /api/dashboard/:id (spread + override the fields
+ * being changed) so that every writable field survives the round-trip.
+ */
+export type DashcardWrite = Pick<
+  MetabaseDashcard,
+  "id" | "card_id" | "row" | "col" | "size_x" | "size_y"
+> &
+  Partial<
+    Pick<
+      MetabaseDashcard,
+      "parameter_mappings" | "visualization_settings" | "series" | "dashboard_tab_id" | "action_id" | "inline_parameters"
+    >
+  >;
+
+/**
+ * Serializes a dashcard for PUT /api/dashboard/:id (tabbed) or
+ * PUT /api/dashboard/:id/cards (tabless). Both endpoints REPLACE the stored
+ * dashcards, so any writable field left out is lost.
+ *
+ * Copies every writable field verbatim. In particular visualization_settings
+ * must never be defaulted to {} for an existing dashcard: for virtual cards
+ * (text, heading, link, iframe) it is the card's entire content, and for
+ * regular cards it holds dashcard-level title/column overrides. When an
+ * existing dashcard arrives without it (caller passed a partial object), the
+ * key is omitted rather than blanked. New dashcards (negative id) get {}.
+ */
+export function toDashcardPayload(dc: DashcardWrite, tabbed: boolean): Record<string, unknown> {
+  const isNew = dc.id < 0;
+  const out: Record<string, unknown> = {
+    id: dc.id,
+    card_id: dc.card_id,
+    row: dc.row,
+    col: dc.col,
+    size_x: dc.size_x,
+    size_y: dc.size_y,
+    parameter_mappings: dc.parameter_mappings ?? [],
+    dashboard_tab_id: tabbed ? (dc.dashboard_tab_id ?? null) : null,
+    action_id: dc.action_id ?? null,
+  };
+  if (dc.visualization_settings !== undefined) {
+    out["visualization_settings"] = dc.visualization_settings;
+  } else if (isNew) {
+    out["visualization_settings"] = {};
+  }
+  if (dc.series !== undefined) {
+    out["series"] = dc.series;
+  } else if (isNew) {
+    out["series"] = [];
+  }
+  if (dc.inline_parameters !== undefined) {
+    out["inline_parameters"] = dc.inline_parameters;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // MetabaseClient options
 // ---------------------------------------------------------------------------
 
@@ -923,18 +984,7 @@ export class MetabaseClient {
           ...(dashboard.tabs ?? []).map((t) => ({ id: t.id, name: t.name })),
           { id: -1, name },
         ],
-        dashcards: dashboard.dashcards.map((dc) => ({
-          id: dc.id,
-          card_id: dc.card_id,
-          row: dc.row,
-          col: dc.col,
-          size_x: dc.size_x,
-          size_y: dc.size_y,
-          parameter_mappings: dc.parameter_mappings,
-          visualization_settings: dc.visualization_settings ?? {},
-          series: dc.series ?? [],
-          dashboard_tab_id: dc.dashboard_tab_id ?? null,
-        })),
+        dashcards: dashboard.dashcards.map((dc) => toDashcardPayload(dc, true)),
       }),
     });
     const newTab = (response.tabs ?? []).find((t) => !existingIds.has(t.id));
@@ -1009,19 +1059,7 @@ export class MetabaseClient {
    */
   async updateDashboardCards(
     dashboardId: number,
-    cards: Array<{
-      id: number;
-      card_id: number | null;
-      row: number;
-      col: number;
-      size_x: number;
-      size_y: number;
-      parameter_mappings: MetabaseParameterMapping[];
-      visualization_settings?: Record<string, unknown>;
-      series?: unknown[];
-      dashboard_tab_id?: number | null;
-      action_id?: number | null;
-    }>,
+    cards: DashcardWrite[],
     orderedTabs: MetabaseDashboardTab[] = [],
   ): Promise<void> {
     if (orderedTabs.length > 0) {
@@ -1030,18 +1068,7 @@ export class MetabaseClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tabs: orderedTabs.map((t) => ({ id: t.id, name: t.name })),
-          dashcards: cards.map((c) => ({
-            id: c.id,
-            card_id: c.card_id,
-            row: c.row,
-            col: c.col,
-            size_x: c.size_x,
-            size_y: c.size_y,
-            parameter_mappings: c.parameter_mappings,
-            visualization_settings: c.visualization_settings ?? {},
-            series: c.series ?? [],
-            dashboard_tab_id: c.dashboard_tab_id ?? null,
-          })),
+          dashcards: cards.map((c) => toDashcardPayload(c, true)),
         }),
       });
     } else {
@@ -1049,19 +1076,7 @@ export class MetabaseClient {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          cards: cards.map((c) => ({
-            id: c.id,
-            card_id: c.card_id,
-            row: c.row,
-            col: c.col,
-            size_x: c.size_x,
-            size_y: c.size_y,
-            parameter_mappings: c.parameter_mappings,
-            visualization_settings: c.visualization_settings ?? {},
-            series: c.series ?? [],
-            dashboard_tab_id: null,
-            action_id: c.action_id ?? null,
-          })),
+          cards: cards.map((c) => toDashcardPayload(c, false)),
           ordered_tabs: [],
         }),
       });
@@ -1110,18 +1125,7 @@ export class MetabaseClient {
         body: JSON.stringify({
           tabs: tabs.map((t) => ({ id: t.id, name: t.name })),
           dashcards: [
-            ...dashboard.dashcards.map((dc) => ({
-              id: dc.id,
-              card_id: dc.card_id,
-              row: dc.row,
-              col: dc.col,
-              size_x: dc.size_x,
-              size_y: dc.size_y,
-              parameter_mappings: dc.parameter_mappings,
-              visualization_settings: dc.visualization_settings ?? {},
-              series: dc.series ?? [],
-              dashboard_tab_id: dc.dashboard_tab_id ?? null,
-            })),
+            ...dashboard.dashcards.map((dc) => toDashcardPayload(dc, true)),
             {
               id: -1,
               card_id: cardId,
@@ -1140,19 +1144,7 @@ export class MetabaseClient {
       newDashcard = response.dashcards.find((dc) => !existingIds.has(dc.id));
     } else {
       const allCards = [
-        ...dashboard.dashcards.map((dc) => ({
-          id: dc.id,
-          card_id: dc.card_id,
-          row: dc.row,
-          col: dc.col,
-          size_x: dc.size_x,
-          size_y: dc.size_y,
-          parameter_mappings: dc.parameter_mappings,
-          visualization_settings: dc.visualization_settings ?? {},
-          series: dc.series ?? [],
-          dashboard_tab_id: null,
-          action_id: null,
-        })),
+        ...dashboard.dashcards.map((dc) => toDashcardPayload(dc, false)),
         {
           id: -1,
           card_id: cardId,
@@ -1255,18 +1247,7 @@ export class MetabaseClient {
         body: JSON.stringify({
           tabs: tabs.map((t) => ({ id: t.id, name: t.name })),
           dashcards: [
-            ...dashboard.dashcards.map((dc) => ({
-              id: dc.id,
-              card_id: dc.card_id,
-              row: dc.row,
-              col: dc.col,
-              size_x: dc.size_x,
-              size_y: dc.size_y,
-              parameter_mappings: dc.parameter_mappings,
-              visualization_settings: dc.visualization_settings ?? {},
-              series: dc.series ?? [],
-              dashboard_tab_id: dc.dashboard_tab_id ?? null,
-            })),
+            ...dashboard.dashcards.map((dc) => toDashcardPayload(dc, true)),
             virtualCard,
           ],
         }),
@@ -1280,19 +1261,7 @@ export class MetabaseClient {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             cards: [
-              ...dashboard.dashcards.map((dc) => ({
-                id: dc.id,
-                card_id: dc.card_id,
-                row: dc.row,
-                col: dc.col,
-                size_x: dc.size_x,
-                size_y: dc.size_y,
-                parameter_mappings: dc.parameter_mappings,
-                visualization_settings: dc.visualization_settings ?? {},
-                series: dc.series ?? [],
-                dashboard_tab_id: null,
-                action_id: null,
-              })),
+              ...dashboard.dashcards.map((dc) => toDashcardPayload(dc, false)),
               { ...virtualCard, action_id: null },
             ],
             ordered_tabs: [],

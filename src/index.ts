@@ -1313,12 +1313,14 @@ You are working with a Metabase instance via its REST API.
           lines.push("(none)");
         } else {
           // "Dashcard ID" = placement id; "Card ID" = saved question id (Pitfall 1)
-          // card_id is null for virtual cards (text blocks, headings)
+          // card_id is null for virtual cards (text, heading, link, iframe) — show their kind
           lines.push("| Dashcard ID | Card ID | Tab ID | Row | Col | Width | Height |");
           lines.push("|------------|---------|--------|-----|-----|-------|--------|");
           for (const dc of dashboard.dashcards) {
+            const virtualDisplay = (dc.visualization_settings?.["virtual_card"] as { display?: string } | undefined)?.display;
+            const cardCell = dc.card_id ?? `(${virtualDisplay ?? "empty virtual card"})`;
             lines.push(
-              `| ${dc.id} | ${dc.card_id ?? "(text)"} | ${dc.dashboard_tab_id ?? "—"} | ${dc.row} | ${dc.col} | ${dc.size_x} | ${dc.size_y} |`,
+              `| ${dc.id} | ${cardCell} | ${dc.dashboard_tab_id ?? "—"} | ${dc.row} | ${dc.col} | ${dc.size_x} | ${dc.size_y} |`,
             );
           }
         }
@@ -1714,18 +1716,20 @@ You are working with a Metabase instance via its REST API.
         }
         // Step 3: build the FULL cards array — every dashcard must be included
         // (omitting any dashcard removes it from the dashboard — Pitfall 2)
-        const fullCardsArray = dashboard.dashcards.map((dc) => ({
-          id: dc.id,
-          card_id: dc.card_id,
-          row: dc.id === dashcard_id ? (row ?? dc.row) : dc.row,
-          col: dc.id === dashcard_id ? (col ?? dc.col) : dc.col,
-          size_x: dc.id === dashcard_id ? (size_x ?? dc.size_x) : dc.size_x,
-          size_y: dc.id === dashcard_id ? (size_y ?? dc.size_y) : dc.size_y,
-          parameter_mappings: dc.parameter_mappings ?? [],
-          dashboard_tab_id: dc.id === dashcard_id
-            ? (tab_id !== undefined ? tab_id : (dc.dashboard_tab_id ?? null))
-            : (dc.dashboard_tab_id ?? null),
-        }));
+        // Spread the original dashcard so visualization_settings (the whole content
+        // of text/heading/link cards), series, action_id and inline_parameters survive.
+        const fullCardsArray = dashboard.dashcards.map((dc) =>
+          dc.id === dashcard_id
+            ? {
+                ...dc,
+                row: row ?? dc.row,
+                col: col ?? dc.col,
+                size_x: size_x ?? dc.size_x,
+                size_y: size_y ?? dc.size_y,
+                dashboard_tab_id: tab_id !== undefined ? tab_id : (dc.dashboard_tab_id ?? null),
+              }
+            : dc,
+        );
         // Step 4: PUT full replacement — preserve tabs (ordered_tabs must include current tabs)
         await client.updateDashboardCards(dashboard_id, fullCardsArray, dashboard.tabs ?? []);
         return {
@@ -1934,6 +1938,18 @@ You are working with a Metabase instance via its REST API.
             ],
           };
         }
+        if (target.card_id === null) {
+          const display = (target.visualization_settings?.["virtual_card"] as { display?: string } | undefined)?.display ?? "virtual";
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `dashboards_connect_filter error: dashcard ${dashcard_id} is a ${display} card with no saved question — only question/model cards have template tags to connect`,
+              },
+            ],
+          };
+        }
         // Step 4: auto-detect target_type from the card's template tag when not provided
         let resolvedTargetType = target_type ?? "variable";
         if (target_type === undefined) {
@@ -1951,37 +1967,25 @@ You are working with a Metabase instance via its REST API.
           }
         }
         // Step 5: build the FULL cards array preserving ALL dashcards (Pitfall 2)
-        const fullCardsArray = dashboard.dashcards.map((dc) => {
-          if (dc.id === dashcard_id) {
-            return {
-              id: dc.id,
-              card_id: dc.card_id,
-              row: dc.row,
-              col: dc.col,
-              size_x: dc.size_x,
-              size_y: dc.size_y,
-              parameter_mappings: [
-                ...(target.parameter_mappings ?? []),
-                {
-                  parameter_id,
-                  card_id: target.card_id,
-                  target: [resolvedTargetType, ["template-tag", tag_name]],
-                },
-              ],
-              ...(dc.dashboard_tab_id !== undefined ? { dashboard_tab_id: dc.dashboard_tab_id } : {}),
-            };
-          }
-          return {
-            id: dc.id,
-            card_id: dc.card_id,
-            row: dc.row,
-            col: dc.col,
-            size_x: dc.size_x,
-            size_y: dc.size_y,
-            parameter_mappings: dc.parameter_mappings ?? [],
-            ...(dc.dashboard_tab_id !== undefined ? { dashboard_tab_id: dc.dashboard_tab_id } : {}),
-          };
-        });
+        // Spread the original dashcards so visualization_settings (the whole content
+        // of text/heading/link cards), series, action_id and inline_parameters survive.
+        const fullCardsArray = dashboard.dashcards.map((dc) =>
+          dc.id === dashcard_id
+            ? {
+                ...dc,
+                // Re-connecting the same parameter replaces its mapping instead of
+                // stacking a duplicate.
+                parameter_mappings: [
+                  ...(target.parameter_mappings ?? []).filter((m) => m.parameter_id !== parameter_id),
+                  {
+                    parameter_id,
+                    card_id: target.card_id,
+                    target: [resolvedTargetType, ["template-tag", tag_name]],
+                  },
+                ],
+              }
+            : dc,
+        );
         // Step 6: PUT the full cards array — preserve tabs
         await client.updateDashboardCards(dashboard_id, fullCardsArray, dashboard.tabs ?? []);
         return {
