@@ -19,7 +19,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import { MetabaseClient, MetabaseApiError, type MetabaseClientOptions } from "./client.js";
 import { WIDGET_TYPE_MATRIX_DOC } from "./widget-types.js";
-import type { MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob } from "./types.js";
+import type { MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob, MetabaseResultColumn } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -190,6 +190,81 @@ function formatQueryResult(response: MetabaseDatasetResponse, maxRows: number): 
  * Does NOT connect the server to any transport — callers (including tests)
  * are responsible for connecting (e.g. server.connect(transport)).
  */
+/**
+ * Renders a card (question or model) header, SQL and template tags as Markdown lines.
+ * Shared by cards_get and models_get.
+ */
+function formatCardDetail(card: MetabaseCard): string[] {
+  const lines: string[] = [
+    `## ${escapeMd(card.name)} (id=${card.id})`,
+    `**Type:** ${escapeMd(card.type ?? "question")}`,
+    `**Description:** ${escapeMd(card.description ?? "—")}`,
+    `**Database ID:** ${card.database_id ?? "—"}`,
+    `**Updated:** ${escapeMd(card.updated_at)}`,
+    "",
+  ];
+
+  // SQL extraction — support both legacy format (dataset_query.type === "native")
+  // and Metabase v0.59+ pMBQL format (stages[i]["lib/type"] === "mbql.stage/native")
+  const nativeStage = card.dataset_query.stages?.find(
+    (s) => s["lib/type"] === "mbql.stage/native",
+  );
+  const isNative =
+    card.dataset_query.type === "native" || nativeStage !== undefined;
+
+  if (isNative) {
+    // v0.59+ pMBQL: SQL is stages[i].native (string); legacy: native.query
+    const sql =
+      nativeStage?.native ??
+      card.dataset_query.native?.query ??
+      "(empty)";
+    // Escape triple-backtick sequences so they cannot break the fenced block
+    const safeSql = sql.replace(/```/g, "\\`\\`\\`");
+    lines.push("**Query (SQL):**");
+    lines.push("```sql");
+    lines.push(safeSql);
+    lines.push("```");
+    // FIX-04: surface the full template-tags configuration so agents can
+    // see filter bindings (field_id, widget_type, defaults) without
+    // reverse-engineering them from the SQL placeholders.
+    const tags = extractTemplateTags(card);
+    if (Object.keys(tags).length > 0) {
+      const safeTags = JSON.stringify(tags, null, 2).replace(/```/g, "\\`\\`\\`");
+      lines.push("");
+      lines.push("**Template tags:**");
+      lines.push("```json");
+      lines.push(safeTags);
+      lines.push("```");
+    }
+  } else {
+    const queryType = card.dataset_query.type ?? card.dataset_query["lib/type"] ?? "unknown";
+    lines.push(
+      `(Non-native card — dataset_query type: ${escapeMd(queryType)}. SQL not available; this server creates only native SQL cards.)`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * Renders a model's result_metadata as a Markdown table of its columns:
+ * name, display name, base type, semantic type, mapped DB field, FK target,
+ * visibility, description.
+ */
+function formatModelColumns(card: MetabaseCard): string {
+  const cols = (card.result_metadata ?? []) as MetabaseResultColumn[];
+  if (cols.length === 0) {
+    return "_No column metadata yet — Metabase fills it in after the model's query runs once (e.g. cards_execute)._";
+  }
+  const header =
+    "| Column | Display name | Base type | Semantic type | Mapped field ID | FK target | Visibility | Description |\n" +
+    "|--------|--------------|-----------|---------------|-----------------|-----------|------------|-------------|";
+  const rows = cols.map(
+    (c) =>
+      `| ${escapeMd(c.name)} | ${escapeMd(c.display_name ?? "—")} | ${escapeMd(c.base_type ?? "—")} | ${escapeMd(c.semantic_type ?? "—")} | ${typeof c.id === "number" ? c.id : "—"} | ${c.fk_target_field_id ?? "—"} | ${escapeMd(c.visibility_type ?? "normal")} | ${escapeMd(c.description ?? "—")} |`,
+  );
+  return `${header}\n${rows.join("\n")}`;
+}
+
 export function createServer(credentials: MetabaseClientOptions = {}): McpServer {
   const server = new McpServer(
     { name: "metabase-mcp", version: "0.1.3" },
@@ -206,7 +281,7 @@ You are working with a Metabase instance via its REST API.
 
 - To create a filter with a dropdown list, use a Field Filter parameter on the card (SQL variable type "Field Filter", tag_config with field_id), not a plain Text/Number parameter. Field Filters let Metabase render a native dropdown populated from the field values.
 - \`values_source_type: card\` on a dashboard filter only works if the connected card uses a \`type: dimension\` (Field Filter) template tag. For plain \`text\`/\`number\`/\`date\` variables, Metabase silently ignores the card source and falls back to a plain text input.
-- A Field Filter is bound to exactly one physical column in one table. You cannot point a single Field Filter at a computed expression or a UNION across tables. For multi-table filtering, use separate Field Filters per table or a Metabase model (dataset) with its own fields — converting a card to a model is not yet supported by this server.
+- A Field Filter is bound to exactly one physical column in one table. You cannot point a single Field Filter at a computed expression or a UNION across tables. For multi-table filtering, use separate Field Filters per table or a Metabase model with its own fields (see Models below).
 - \`dashboards_connect_filter\` auto-detects whether to use \`target_type='dimension'\` or \`'variable'\` by reading the card's template tag. You do not need to pass \`target_type\` explicitly unless you want to override this detection.
 - Always link dashboard filter widgets to card parameters after adding them; an unlinked filter has no effect.
 - Use "question" cards (GUI-based) for simple aggregations and "native" cards for complex SQL. Mixing both on one dashboard is fine.
@@ -226,6 +301,12 @@ You are working with a Metabase instance via its REST API.
 - \`multiIf\`/\`if\` conditions must be UInt8: \`0 + (x = 'a')\` is UInt16 and fails — use \`0 OR (x = 'a')\`.
 - \`multiIf\` branches must share a type: mixing \`toStartOfDay\` (DateTime) and \`toStartOfMonth\` (Date) fails — wrap all in \`toDate(...)\`.
 - Tables on ReplacingMergeTree need \`FINAL\` (or argMax) to hide not-yet-merged duplicates.
+
+## Models
+
+- A model is a card with type "model": a curated dataset other SQL uses as a table via \`{{#<id>-<slug>}}\`. Use \`models_*\` tools for them; \`models_convert\` switches a card between question and model (same ID).
+- Model column metadata (\`models_update_columns\`) is what makes a model useful: friendly display names, semantic types, and \`field_id\` mapping of SQL columns to real DB fields (enables field filters and drill-through on the model's columns).
+- A brand-new native model may have no column metadata until its query runs once (\`cards_execute\`).
 
 ## Transforms & jobs
 
@@ -877,54 +958,7 @@ You are working with a Metabase instance via its REST API.
       try {
         const client = new MetabaseClient(credentials);
         const card: MetabaseCard = await client.getCard(card_id);
-        const lines: string[] = [
-          `## ${escapeMd(card.name)} (id=${card.id})`,
-          `**Description:** ${escapeMd(card.description ?? "—")}`,
-          `**Database ID:** ${card.database_id ?? "—"}`,
-          `**Updated:** ${escapeMd(card.updated_at)}`,
-          "",
-        ];
-
-        // SQL extraction — support both legacy format (dataset_query.type === "native")
-        // and Metabase v0.59+ pMBQL format (stages[i]["lib/type"] === "mbql.stage/native")
-        const nativeStage = card.dataset_query.stages?.find(
-          (s) => s["lib/type"] === "mbql.stage/native",
-        );
-        const isNative =
-          card.dataset_query.type === "native" || nativeStage !== undefined;
-
-        if (isNative) {
-          // v0.59+ pMBQL: SQL is stages[i].native (string); legacy: native.query
-          const sql =
-            nativeStage?.native ??
-            card.dataset_query.native?.query ??
-            "(empty)";
-          // Escape triple-backtick sequences so they cannot break the fenced block
-          const safeSql = sql.replace(/```/g, "\\`\\`\\`");
-          lines.push("**Query (SQL):**");
-          lines.push("```sql");
-          lines.push(safeSql);
-          lines.push("```");
-          // FIX-04: surface the full template-tags configuration so agents can
-          // see filter bindings (field_id, widget_type, defaults) without
-          // reverse-engineering them from the SQL placeholders.
-          const tags = extractTemplateTags(card);
-          if (Object.keys(tags).length > 0) {
-            const safeTags = JSON.stringify(tags, null, 2).replace(/```/g, "\\`\\`\\`");
-            lines.push("");
-            lines.push("**Template tags:**");
-            lines.push("```json");
-            lines.push(safeTags);
-            lines.push("```");
-          }
-        } else {
-          const queryType = card.dataset_query.type ?? card.dataset_query["lib/type"] ?? "unknown";
-          lines.push(
-            `(Non-native card — dataset_query type: ${escapeMd(queryType)}. SQL not available; this server creates only native SQL cards.)`,
-          );
-        }
-
-        const text = lines.join("\n");
+        const text = formatCardDetail(card).join("\n");
         return { content: [{ type: "text", text }] };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1964,6 +1998,210 @@ You are working with a Metabase instance via its REST API.
           isError: true,
           content: [{ type: "text", text: `dashboards_connect_filter error: ${msg}` }],
         };
+      }
+    },
+  );
+
+  // =========================================================================
+  // Models (cards with type "model")
+  // =========================================================================
+  // Models share /api/card with questions. Model tools refuse to operate on
+  // questions (getModel type guard) so an agent cannot edit or delete a
+  // question by passing the wrong ID; models_convert is the explicit switch.
+
+  const modelColumnUpdateSchema = z.object({
+    display_name: z.string().min(1).optional().describe("Friendly column name shown in Metabase"),
+    description: z.string().optional().describe("Column description"),
+    semantic_type: z
+      .string()
+      .nullable()
+      .optional()
+      .describe("Metabase semantic type, e.g. 'type/PK', 'type/FK', 'type/Name', 'type/Category', 'type/Currency', 'type/CreationTimestamp', 'type/Email', 'type/URL'. null clears it."),
+    field_id: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("Map this column to a real database field (\"Database column this maps to\"); enables field filters/drill-through as on the table column. Find IDs with tables_get. null removes the mapping."),
+    fk_target_field_id: z
+      .number()
+      .int()
+      .positive()
+      .nullable()
+      .optional()
+      .describe("For semantic_type 'type/FK': the field ID this column points to"),
+    visibility_type: z
+      .enum(["normal", "details-only", "hidden"])
+      .optional()
+      .describe("'normal' (shown), 'details-only' (only in detail view), 'hidden'"),
+  });
+
+  server.registerTool(
+    "models_list",
+    {
+      description: "List models (curated datasets saved as cards with type 'model'). Optionally filter by name substring. Returns ID, name, description, database ID, query type, and last-updated date.",
+      inputSchema: {
+        name_filter: z.string().optional().describe("Optional case-insensitive substring to filter model names"),
+      },
+    },
+    async ({ name_filter }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const models = await client.listModels(name_filter);
+        const header =
+          "| ID | Name | Description | Database ID | Query | Updated |\n" +
+          "|----|------|-------------|-------------|-------|---------|";
+        const rows = models.map(
+          (m) =>
+            `| ${m.id} | ${escapeMd(m.name)} | ${escapeMd(m.description ?? "—")} | ${m.database_id ?? "—"} | ${escapeMd(String((m as { query_type?: string }).query_type ?? "—"))} | ${escapeMd(m.updated_at)} |`,
+        );
+        return { content: [{ type: "text", text: rows.length > 0 ? `${header}\n${rows.join("\n")}` : header }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_list error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_get",
+    {
+      description: "Retrieve a model: SQL, template tags, and its column metadata (display names, semantic types, mapped database field IDs, FK targets, visibility, descriptions). Reference a model in SQL as {{#<id>-<slug>}}.",
+      inputSchema: { model_id: z.number().int().positive().describe("Model (card) ID") },
+    },
+    async ({ model_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const model = await client.getModel(model_id);
+        const text = [...formatCardDetail(model), "", "**Columns:**", "", formatModelColumns(model)].join("\n");
+        return { content: [{ type: "text", text }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_get error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_create",
+    {
+      description: "Create a native SQL model. Other SQL (cards, transforms) can then use it as a table via {{#<id>-<slug>}}. After creating, review/curate columns with models_get and models_update_columns.",
+      inputSchema: {
+        database_id: z.number().int().positive().describe("Metabase database ID the SQL runs against"),
+        sql: z.string().min(1).describe("Native SQL query defining the model"),
+        name: z.string().min(1).describe("Model name"),
+        description: z.string().optional().describe("Optional description"),
+      },
+    },
+    async ({ database_id, sql, name, description }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const created = await client.createCard(database_id, sql, name, description, undefined, undefined, "table", "model");
+        const text = [`Model created. Model ID: ${created.id}`, "", ...formatCardDetail(created), "", "**Columns:**", "", formatModelColumns(created)].join("\n");
+        return { content: [{ type: "text", text }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_create error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_update",
+    {
+      description: "Update a model's name, description, or SQL. Only provided fields change. After changing SQL, re-check columns with models_get — renamed/removed columns lose their curated metadata. Refuses to edit questions (use cards_update).",
+      inputSchema: {
+        model_id: z.number().int().positive().describe("Model (card) ID"),
+        name: z.string().min(1).optional().describe("New name"),
+        description: z.string().optional().describe("New description"),
+        sql: z.string().min(1).optional().describe("New native SQL (keeps the model's database)"),
+      },
+    },
+    async ({ model_id, name, description, sql }) => {
+      try {
+        if (name === undefined && description === undefined && sql === undefined) {
+          throw new Error("No fields to update: pass at least one of name, description, sql.");
+        }
+        const client = new MetabaseClient(credentials);
+        const model = await client.getModel(model_id);
+        const databaseId = model.database_id ?? model.dataset_query.database;
+        const updated = await client.updateCard(model_id, { name, description, sql, databaseId: sql !== undefined ? databaseId : undefined });
+        const text = [`Model updated.`, "", ...formatCardDetail(updated), "", "**Columns:**", "", formatModelColumns(updated)].join("\n");
+        return { content: [{ type: "text", text }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_update error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_update_columns",
+    {
+      description: "Edit a model's column metadata: display name, description, semantic type, mapping to a database field (field_id), FK target, visibility. Only listed columns and fields change. Column names must match models_get output.",
+      inputSchema: {
+        model_id: z.number().int().positive().describe("Model (card) ID"),
+        columns: z
+          .record(z.string(), modelColumnUpdateSchema)
+          .refine((r) => Object.keys(r).length > 0, "columns must contain at least one column")
+          .describe("Map of column name → changes. Example: {\"trip_date\": {\"display_name\": \"Дата поездки\", \"field_id\": 1234}, \"cps_email\": {\"semantic_type\": \"type/Email\"}}"),
+      },
+    },
+    async ({ model_id, columns }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const updated = await client.updateModelColumns(model_id, columns);
+        return {
+          content: [{ type: "text", text: `Model ${model_id} columns updated: ${Object.keys(columns).join(", ")}.\n\n${formatModelColumns(updated)}` }],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_update_columns error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_convert",
+    {
+      description: "Convert a saved question into a model (to='model') or a model back into a question (to='question'). The card ID stays the same, so dashboards and {{#id}} references keep working.",
+      inputSchema: {
+        card_id: z.number().int().positive().describe("Card ID"),
+        to: z.enum(["model", "question"]).describe("Target type"),
+      },
+    },
+    async ({ card_id, to }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const card = await client.getCard(card_id);
+        if ((card.type ?? "question") === to) {
+          return { content: [{ type: "text", text: `Card ${card_id} ("${card.name}") is already a ${to}; nothing changed.` }] };
+        }
+        const updated = await client.setCardType(card_id, to);
+        return { content: [{ type: "text", text: `Card ${card_id} ("${updated.name}") converted from ${card.type ?? "question"} to ${updated.type ?? to}.` }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_convert error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "models_delete",
+    {
+      description: "Permanently delete a model. Questions, transforms and models that reference it via {{#<id>-…}} will break — check before deleting. Refuses to delete questions (use cards_delete).",
+      inputSchema: { model_id: z.number().int().positive().describe("Model (card) ID") },
+    },
+    async ({ model_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const model = await client.getModel(model_id);
+        await client.deleteCard(model_id);
+        return { content: [{ type: "text", text: `Model ${model_id} ("${model.name}") deleted.` }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `models_delete error: ${msg}` }] };
       }
     },
   );

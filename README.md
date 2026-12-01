@@ -172,6 +172,17 @@ A successful response looks like:
 {"ok": true, "server": "metabase-mcp", "version": "0.1.0"}
 ```
 
+## Models
+
+Models are cards with `type: "model"` — curated datasets that other SQL can use as a table via `{{#<id>-<slug>}}`.
+
+| Tool | Purpose |
+|------|---------|
+| `models_list`, `models_get` | List models; show SQL plus column metadata (display names, semantic types, mapped DB field IDs, visibility) |
+| `models_create`, `models_update`, `models_delete` | Native SQL model CRUD. Model tools refuse to touch questions |
+| `models_update_columns` | Edit column metadata: display name, description, semantic type, mapping to a DB field (`field_id`), FK target, visibility |
+| `models_convert` | Turn a question into a model or back; the card ID stays the same |
+
 ## Transforms & Jobs
 
 Tools for Metabase transforms (native SQL materialised into warehouse tables) and their cron jobs:

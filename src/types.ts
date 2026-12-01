@@ -68,6 +68,7 @@ export interface MetabaseCardListItem {
   created_at: string;
   display: string;
   archived: boolean;
+  type?: string;                         // "question" | "model" | "metric" (v0.59 list items carry it)
 }
 
 /**
@@ -477,4 +478,39 @@ export interface MetabaseTransformTag {
   built_in_type: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Models (cards with type "model")
+// ---------------------------------------------------------------------------
+
+/**
+ * One column entry of a card's result_metadata. For models this is the
+ * user-editable column metadata (Metabase "model metadata" editor).
+ *
+ * id: for native-SQL models, the physical database field the column is mapped
+ *     to ("Database column this maps to"). Mapping is what lets Field Filters
+ *     and drill-through treat the column like the real table column.
+ */
+export interface MetabaseResultColumn {
+  name: string;
+  display_name?: string;
+  description?: string | null;
+  base_type?: string;
+  semantic_type?: string | null;
+  id?: number | null;
+  fk_target_field_id?: number | null;
+  visibility_type?: string | null; // "normal" | "details-only" | "hidden"
+  field_ref?: unknown;
+  [key: string]: unknown;
+}
+
+/** Editable subset of a model column's metadata (models_update_columns). */
+export interface MetabaseModelColumnUpdate {
+  display_name?: string;
+  description?: string;
+  semantic_type?: string | null;
+  field_id?: number | null;
+  fk_target_field_id?: number | null;
+  visibility_type?: "normal" | "details-only" | "hidden";
 }

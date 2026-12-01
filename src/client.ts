@@ -10,7 +10,7 @@
  * MetabaseClient:   HTTP client scoped to a single Metabase instance.
  */
 
-import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag, MetabaseTransform, MetabaseTransformNativeQuery, MetabaseTransformRunList, MetabaseTransformJob, MetabaseTransformTag } from "./types.js";
+import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag, MetabaseTransform, MetabaseTransformNativeQuery, MetabaseTransformRunList, MetabaseTransformJob, MetabaseTransformTag, MetabaseResultColumn, MetabaseModelColumnUpdate } from "./types.js";
 import { allowedWidgetTypes, defaultWidgetType } from "./widget-types.js";
 
 // ---------------------------------------------------------------------------
@@ -505,6 +505,7 @@ export class MetabaseClient {
     tagTypes?: Record<string, string>,
     tagConfigs?: Record<string, TagConfig>,
     display?: string,
+    cardType?: "question" | "model",
   ): Promise<MetabaseCard> {
     const templateTags = buildTemplateTags(sql, tagTypes);
     if (tagConfigs) {
@@ -525,6 +526,9 @@ export class MetabaseClient {
     };
     if (description !== undefined) {
       body["description"] = description;
+    }
+    if (cardType !== undefined) {
+      body["type"] = cardType;
     }
     return this.request<MetabaseCard>("/api/card", {
       method: "POST",
@@ -703,6 +707,97 @@ export class MetabaseClient {
       );
     }
     // 204 No Content — return void
+  }
+
+  // -------------------------------------------------------------------------
+  // Models (cards with type "model")
+  // -------------------------------------------------------------------------
+  //
+  // A model is a card whose top-level `type` is "model". It shares all of
+  // /api/card with questions; what is model-specific is its user-editable
+  // column metadata in result_metadata (display names, semantic types and,
+  // for native SQL models, the mapping of each column to a real DB field).
+
+  /**
+   * Lists models. GET /api/card has no working type filter in v0.59
+   * (?f=model / ?f=models → 400), so models are filtered client-side.
+   */
+  async listModels(nameFilter?: string): Promise<MetabaseCardListItem[]> {
+    const cards = await this.listCards(nameFilter);
+    return cards.filter((c) => c.type === "model");
+  }
+
+  /** Fetches a card and asserts it is a model (avoids editing questions by mistake). */
+  async getModel(modelId: number): Promise<MetabaseCard> {
+    const card = await this.getCard(modelId);
+    if (card.type !== "model") {
+      throw new Error(
+        `Card ${modelId} ("${card.name}") is a ${card.type ?? "question"}, not a model. Use the cards_* tools, or models_convert to turn it into a model.`,
+      );
+    }
+    return card;
+  }
+
+  /** PUT /api/card/:id {type} — converts a question to a model or back. */
+  async setCardType(cardId: number, cardType: "question" | "model"): Promise<MetabaseCard> {
+    return this.request<MetabaseCard>(`/api/card/${cardId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: cardType }),
+    });
+  }
+
+  /**
+   * Edits model column metadata (read-modify-write of result_metadata).
+   *
+   * Metabase stores the whole result_metadata array, so the full array is sent
+   * back with only the requested columns changed. Unknown column names are
+   * rejected before any write. field_id maps the column to a database field
+   * (stored as the column's `id`); null removes the mapping.
+   */
+  async updateModelColumns(
+    modelId: number,
+    columns: Record<string, MetabaseModelColumnUpdate>,
+  ): Promise<MetabaseCard> {
+    const model = await this.getModel(modelId);
+    const current = (model.result_metadata ?? []) as MetabaseResultColumn[];
+    if (current.length === 0) {
+      throw new Error(
+        `Model ${modelId} has no column metadata yet — run it once (cards_execute) so Metabase computes its columns, then retry.`,
+      );
+    }
+    const known = new Set(current.map((c) => c.name));
+    const unknown = Object.keys(columns).filter((n) => !known.has(n));
+    if (unknown.length > 0) {
+      throw new Error(
+        `Unknown column(s) for model ${modelId}: ${unknown.join(", ")}. Available: ${[...known].join(", ")}`,
+      );
+    }
+
+    const updated = current.map((col) => {
+      const u = columns[col.name];
+      if (!u) return col;
+      const next: MetabaseResultColumn = { ...col };
+      if (u.display_name !== undefined) next.display_name = u.display_name;
+      if (u.description !== undefined) next.description = u.description;
+      if (u.semantic_type !== undefined) next.semantic_type = u.semantic_type;
+      if (u.fk_target_field_id !== undefined) next.fk_target_field_id = u.fk_target_field_id;
+      if (u.visibility_type !== undefined) next.visibility_type = u.visibility_type;
+      if (u.field_id !== undefined) {
+        if (u.field_id === null) {
+          delete next.id;
+        } else {
+          next.id = u.field_id;
+        }
+      }
+      return next;
+    });
+
+    return this.request<MetabaseCard>(`/api/card/${modelId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ result_metadata: updated }),
+    });
   }
 
   // -------------------------------------------------------------------------
