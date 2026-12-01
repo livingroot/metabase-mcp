@@ -205,6 +205,29 @@ describe("MetabaseClient", () => {
   // listDatabases()
   // -------------------------------------------------------------------------
 
+  describe("empty response bodies", () => {
+    const emptyResponse = (status: number) =>
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status,
+        statusText: "",
+        json: () => Promise.reject(new SyntaxError("Unexpected end of JSON input")),
+        text: () => Promise.resolve(""),
+      } as unknown as Response);
+
+    it("resolves undefined on 204 No Content without parsing JSON", async () => {
+      vi.stubGlobal("fetch", emptyResponse(204));
+      const client = new MetabaseClient({ baseUrl: BASE_URL, apiKey: API_KEY });
+      await expect(client.deleteTransformJob(5)).resolves.toBeUndefined();
+    });
+
+    it("tolerates an empty 200/202 body on allowEmpty endpoints (transform run)", async () => {
+      vi.stubGlobal("fetch", emptyResponse(202));
+      const client = new MetabaseClient({ baseUrl: BASE_URL, apiKey: API_KEY });
+      await expect(client.runTransform(2)).resolves.toBeUndefined();
+    });
+  });
+
   describe("listDatabases()", () => {
     it("returns the raw response when fetch resolves a plain array body", async () => {
       const mockData = [

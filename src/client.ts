@@ -10,7 +10,7 @@
  * MetabaseClient:   HTTP client scoped to a single Metabase instance.
  */
 
-import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag } from "./types.js";
+import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag, MetabaseTransform, MetabaseTransformNativeQuery, MetabaseTransformRunList, MetabaseTransformJob, MetabaseTransformTag } from "./types.js";
 import { allowedWidgetTypes, defaultWidgetType } from "./widget-types.js";
 
 // ---------------------------------------------------------------------------
@@ -185,7 +185,7 @@ export class MetabaseClient {
    * Prepends baseUrl, injects X-Api-Key + Accept: application/json headers,
    * and on a non-2xx response reads the body and throws MetabaseApiError.
    */
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, allowEmpty = false): Promise<T> {
     const url = `${this.baseUrl}${path}`;
 
     const mergedHeaders: Record<string, string> = {
@@ -226,6 +226,17 @@ export class MetabaseClient {
       }
 
       throw new MetabaseApiError(errorMessage, response.status, rawBody);
+    }
+
+    // 204 No Content (DELETE, some POST actions) has no body to parse.
+    if (response.status === 204) {
+      return undefined as T;
+    }
+    // allowEmpty: endpoints that may answer 200/202 with an empty body
+    // (transform DELETE / run). Read as text so an empty body is not a JSON error.
+    if (allowEmpty) {
+      const text = await response.text();
+      return (text.trim().length > 0 ? JSON.parse(text) : undefined) as T;
     }
 
     return response.json() as Promise<T>;
@@ -1266,4 +1277,269 @@ export class MetabaseClient {
 
     return response.text();
   }
+
+  // -------------------------------------------------------------------------
+  // Transforms, transform jobs (cron) and transform tags
+  // -------------------------------------------------------------------------
+  //
+  // Endpoints (v0.59, no /api/ee prefix):
+  //   /api/transform[/:id[/run|/table]], /api/transform/run (run history)
+  //   /api/transform-job[/:id[/run|/transforms]]
+  //   /api/transform-tag[/:id]
+  //
+  // A job runs every transform that carries at least one of the job's tag_ids.
+  // Transform sources use the MBQL 5 "stages" format, not dataset_query.native.
+
+  private jsonInit(method: string, body: unknown): RequestInit {
+    return {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    };
+  }
+
+  /** GET /api/transform — bare array of all transforms. */
+  async listTransforms(): Promise<MetabaseTransform[]> {
+    return this.request<MetabaseTransform[]>("/api/transform");
+  }
+
+  /** GET /api/transform/:id */
+  async getTransform(transformId: number): Promise<MetabaseTransform> {
+    return this.request<MetabaseTransform>(`/api/transform/${transformId}`);
+  }
+
+  /**
+   * POST /api/transform — creates a native-SQL transform writing to a table.
+   * Template tags (incl. {{#87-slug}} card references) are derived from the SQL
+   * by buildTemplateTags(), exactly as for cards.
+   */
+  async createTransform(input: {
+    databaseId: number;
+    sql: string;
+    name: string;
+    targetSchema: string;
+    targetTable: string;
+    targetDatabaseId?: number;
+    description?: string;
+    tagIds?: number[];
+    collectionId?: number;
+  }): Promise<MetabaseTransform> {
+    const body: Record<string, unknown> = {
+      name: input.name,
+      source: {
+        type: "query",
+        query: buildNativeTransformQuery(input.databaseId, input.sql),
+      },
+      target: {
+        type: "table",
+        schema: input.targetSchema,
+        name: input.targetTable,
+        database: input.targetDatabaseId ?? input.databaseId,
+      },
+    };
+    if (input.description !== undefined) body["description"] = input.description;
+    if (input.tagIds !== undefined) body["tag_ids"] = input.tagIds;
+    if (input.collectionId !== undefined) body["collection_id"] = input.collectionId;
+    return this.request<MetabaseTransform>("/api/transform", this.jsonInit("POST", body));
+  }
+
+  /**
+   * PUT /api/transform/:id — read-modify-write partial update.
+   *
+   * Fetches the current transform first so that a SQL change keeps the source
+   * database and any other stage/source keys, and so that changing only the
+   * target schema or only the table name keeps the other target fields.
+   * Existing template-tag configs are preserved for tags still present in the
+   * new SQL (same tag name → old config wins).
+   */
+  async updateTransform(
+    transformId: number,
+    updates: {
+      name?: string;
+      description?: string;
+      sql?: string;
+      targetSchema?: string;
+      targetTable?: string;
+      tagIds?: number[];
+    },
+  ): Promise<MetabaseTransform> {
+    const body: Record<string, unknown> = {};
+    if (updates.name !== undefined) body["name"] = updates.name;
+    if (updates.description !== undefined) body["description"] = updates.description;
+    if (updates.tagIds !== undefined) body["tag_ids"] = updates.tagIds;
+
+    const needsCurrent =
+      updates.sql !== undefined || updates.targetSchema !== undefined || updates.targetTable !== undefined;
+    if (needsCurrent) {
+      const current = await this.getTransform(transformId);
+
+      if (updates.sql !== undefined) {
+        const query = current.source?.query;
+        const stage0 = query?.stages?.[0];
+        if (current.source?.type !== "query" || !query || !stage0 || typeof stage0.native !== "string") {
+          throw new Error(
+            `Transform ${transformId} is not a native SQL transform (source_type: ${current.source_type ?? current.source?.type ?? "unknown"}); its SQL cannot be replaced by this tool.`,
+          );
+        }
+        const oldTags = (stage0["template-tags"] ?? {}) as Record<string, unknown>;
+        const newTags = buildTemplateTags(updates.sql);
+        for (const name of Object.keys(newTags)) {
+          if (oldTags[name] !== undefined) newTags[name] = oldTags[name];
+        }
+        body["source"] = {
+          ...current.source,
+          query: {
+            ...query,
+            stages: [{ ...stage0, native: updates.sql, "template-tags": newTags }],
+          },
+        };
+      }
+
+      if (updates.targetSchema !== undefined || updates.targetTable !== undefined) {
+        body["target"] = {
+          ...current.target,
+          ...(updates.targetSchema !== undefined ? { schema: updates.targetSchema } : {}),
+          ...(updates.targetTable !== undefined ? { name: updates.targetTable } : {}),
+        };
+      }
+    }
+
+    if (Object.keys(body).length === 0) {
+      throw new Error("No fields to update: pass at least one of name, description, sql, target_schema, target_table, tag_ids.");
+    }
+    return this.request<MetabaseTransform>(`/api/transform/${transformId}`, this.jsonInit("PUT", body));
+  }
+
+  /** DELETE /api/transform/:id — removes the transform definition (not its table). */
+  async deleteTransform(transformId: number): Promise<void> {
+    await this.request<unknown>(`/api/transform/${transformId}`, { method: "DELETE" }, true);
+  }
+
+  /** DELETE /api/transform/:id/table — drops the transform's target table in the warehouse. */
+  async deleteTransformTable(transformId: number): Promise<void> {
+    await this.request<unknown>(`/api/transform/${transformId}/table`, { method: "DELETE" }, true);
+  }
+
+  /** POST /api/transform/:id/run — starts a manual run; returns whatever Metabase answers (may be empty). */
+  async runTransform(transformId: number): Promise<unknown> {
+    return this.request<unknown>(`/api/transform/${transformId}/run`, { method: "POST" }, true);
+  }
+
+  /**
+   * GET /api/transform/run — paginated run history, newest first.
+   * Multi-valued filters are sent as repeated query keys (statuses=a&statuses=b).
+   */
+  async listTransformRuns(
+    opts: { transformIds?: number[]; statuses?: string[]; limit?: number; offset?: number } = {},
+  ): Promise<MetabaseTransformRunList> {
+    const params = new URLSearchParams();
+    for (const id of opts.transformIds ?? []) params.append("transform-ids", String(id));
+    for (const s of opts.statuses ?? []) params.append("statuses", s);
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return this.request<MetabaseTransformRunList>(`/api/transform/run${qs ? `?${qs}` : ""}`);
+  }
+
+  /** GET /api/transform-job */
+  async listTransformJobs(): Promise<MetabaseTransformJob[]> {
+    return this.request<MetabaseTransformJob[]>("/api/transform-job");
+  }
+
+  /** GET /api/transform-job/:id */
+  async getTransformJob(jobId: number): Promise<MetabaseTransformJob> {
+    return this.request<MetabaseTransformJob>(`/api/transform-job/${jobId}`);
+  }
+
+  /** GET /api/transform-job/:id/transforms — transforms this job will run (matched by tag). */
+  async listTransformJobTransforms(jobId: number): Promise<MetabaseTransform[]> {
+    return this.request<MetabaseTransform[]>(`/api/transform-job/${jobId}/transforms`);
+  }
+
+  /**
+   * POST /api/transform-job — ui_display_type "cron/raw" makes the Metabase UI
+   * show the schedule as a raw cron string instead of trying to fit it into the builder.
+   */
+  async createTransformJob(input: {
+    name: string;
+    schedule: string;
+    tagIds: number[];
+    description?: string;
+  }): Promise<MetabaseTransformJob> {
+    const body: Record<string, unknown> = {
+      name: input.name,
+      schedule: input.schedule,
+      ui_display_type: "cron/raw",
+      tag_ids: input.tagIds,
+    };
+    if (input.description !== undefined) body["description"] = input.description;
+    return this.request<MetabaseTransformJob>("/api/transform-job", this.jsonInit("POST", body));
+  }
+
+  /** PUT /api/transform-job/:id — partial update; never sends null for omitted fields. */
+  async updateTransformJob(
+    jobId: number,
+    updates: { name?: string; schedule?: string; tagIds?: number[]; description?: string },
+  ): Promise<MetabaseTransformJob> {
+    const body: Record<string, unknown> = {};
+    if (updates.name !== undefined) body["name"] = updates.name;
+    if (updates.description !== undefined) body["description"] = updates.description;
+    if (updates.schedule !== undefined) {
+      body["schedule"] = updates.schedule;
+      body["ui_display_type"] = "cron/raw";
+    }
+    if (updates.tagIds !== undefined) body["tag_ids"] = updates.tagIds;
+    if (Object.keys(body).length === 0) {
+      throw new Error("No fields to update: pass at least one of name, description, schedule, tag_ids.");
+    }
+    return this.request<MetabaseTransformJob>(`/api/transform-job/${jobId}`, this.jsonInit("PUT", body));
+  }
+
+  /** DELETE /api/transform-job/:id */
+  async deleteTransformJob(jobId: number): Promise<void> {
+    await this.request<unknown>(`/api/transform-job/${jobId}`, { method: "DELETE" }, true);
+  }
+
+  /** POST /api/transform-job/:id/run — runs all of the job's transforms now. */
+  async runTransformJob(jobId: number): Promise<unknown> {
+    return this.request<unknown>(`/api/transform-job/${jobId}/run`, { method: "POST" }, true);
+  }
+
+  /** GET /api/transform-tag */
+  async listTransformTags(): Promise<MetabaseTransformTag[]> {
+    return this.request<MetabaseTransformTag[]>("/api/transform-tag");
+  }
+
+  /** POST /api/transform-tag */
+  async createTransformTag(name: string): Promise<MetabaseTransformTag> {
+    return this.request<MetabaseTransformTag>("/api/transform-tag", this.jsonInit("POST", { name }));
+  }
+
+  /** PUT /api/transform-tag/:id */
+  async updateTransformTag(tagId: number, name: string): Promise<MetabaseTransformTag> {
+    return this.request<MetabaseTransformTag>(`/api/transform-tag/${tagId}`, this.jsonInit("PUT", { name }));
+  }
+
+  /** DELETE /api/transform-tag/:id */
+  async deleteTransformTag(tagId: number): Promise<void> {
+    await this.request<unknown>(`/api/transform-tag/${tagId}`, { method: "DELETE" }, true);
+  }
+}
+
+/**
+ * Builds the MBQL 5 native query used as a transform source:
+ *   { "lib/type": "mbql/query", database, stages: [{ "lib/type": "mbql.stage/native", native, "template-tags" }] }
+ */
+export function buildNativeTransformQuery(databaseId: number, sql: string): MetabaseTransformNativeQuery {
+  return {
+    "lib/type": "mbql/query",
+    database: databaseId,
+    stages: [
+      {
+        "lib/type": "mbql.stage/native",
+        native: sql,
+        "template-tags": buildTemplateTags(sql),
+      },
+    ],
+  };
 }

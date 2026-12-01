@@ -19,7 +19,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import { MetabaseClient, MetabaseApiError, type MetabaseClientOptions } from "./client.js";
 import { WIDGET_TYPE_MATRIX_DOC } from "./widget-types.js";
-import type { MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard } from "./types.js";
+import type { MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -226,6 +226,15 @@ You are working with a Metabase instance via its REST API.
 - \`multiIf\`/\`if\` conditions must be UInt8: \`0 + (x = 'a')\` is UInt16 and fails — use \`0 OR (x = 'a')\`.
 - \`multiIf\` branches must share a type: mixing \`toStartOfDay\` (DateTime) and \`toStartOfMonth\` (Date) fails — wrap all in \`toDate(...)\`.
 - Tables on ReplacingMergeTree need \`FINAL\` (or argMax) to hide not-yet-merged duplicates.
+
+## Transforms & jobs
+
+- A transform materialises a native SQL query into a warehouse table (\`transforms_*\`). A job (\`transform_jobs_*\`) is a cron schedule that runs every transform carrying one of the job's tags (\`transform_tags_*\`). Tags are the ONLY link between jobs and transforms: to schedule a transform, give it a tag that a job uses (or create a tag + job).
+- Job schedules are Quartz cron with 7 fields: \`second minute hour day-of-month month day-of-week year\`, exactly one of day-of-month/day-of-week is \`?\` (e.g. \`0 */10 * * * ? *\`, \`0 0 3 * * ? *\`). They run in the Metabase system timezone.
+- Transform SQL supports \`{{#<card_id>-<slug>}}\` references to saved questions/models, like cards.
+- The output table appears only after the first successful run (\`transforms_run\`, then poll \`transform_runs_list\`). To use it in a Field Filter, Metabase must sync it first.
+- Runs are asynchronous; failures and their error text show up in \`transform_runs_list\` (filter \`statuses: ["failed"]\`).
+- Do not delete built-in tags/jobs (\`built_in_type\` hourly/daily/weekly/monthly) unless the user explicitly asks.
 
 ## Query & schema exploration
 
@@ -1955,6 +1964,489 @@ You are working with a Metabase instance via its REST API.
           isError: true,
           content: [{ type: "text", text: `dashboards_connect_filter error: ${msg}` }],
         };
+      }
+    },
+  );
+
+  // =========================================================================
+  // Transforms, transform jobs (cron) and transform tags
+  // =========================================================================
+  // A transform materialises a native SQL query into a warehouse table.
+  // A job runs, on a Quartz cron schedule, every transform carrying one of its
+  // tags — tags are the only link between jobs and transforms.
+  //
+  // All ids validated with z.number().int().positive() (path injection guard).
+  // Errors never echo METABASE_API_KEY or raw URLs. escapeMd() on table cells.
+
+  const transformTextResult = (text: string) => ({ content: [{ type: "text" as const, text }] });
+  const transformToolError = (tool: string, err: unknown) => ({
+    isError: true,
+    content: [{ type: "text" as const, text: `${tool} error: ${err instanceof Error ? err.message : String(err)}` }],
+  });
+
+  const cronSchema = z
+    .string()
+    .trim()
+    .refine((s) => {
+      const n = s.split(/\s+/).length;
+      return n === 6 || n === 7;
+    }, "schedule must be a Quartz cron expression with 6 or 7 space-separated fields: second minute hour day-of-month month day-of-week [year]")
+    .describe(
+      "Quartz cron (Metabase format): 'second minute hour day-of-month month day-of-week [year]'. " +
+      "Exactly one of day-of-month / day-of-week must be '?'. Examples: '0 */10 * * * ? *' (every 10 min), " +
+      "'0 0 * * * ? *' (hourly), '0 0 3 * * ? *' (daily 03:00), '0 0 0 ? * 1 *' (weekly, Sunday), '0 0 0 1 * ? *' (monthly). " +
+      "Runs in the Metabase system timezone.",
+    );
+
+  const RUN_STATUSES = ["started", "succeeded", "failed", "timeout", "canceling", "canceled"] as const;
+
+  const formatRun = (run: { status: string; start_time: string | null; end_time: string | null } | null | undefined): string =>
+    run ? `${run.status} ${run.end_time ?? run.start_time ?? ""}`.trim() : "never run";
+
+  const tagNameMap = async (client: MetabaseClient): Promise<Map<number, string>> => {
+    const tags = await client.listTransformTags();
+    return new Map(tags.map((t) => [t.id, t.name]));
+  };
+
+  const formatTagList = (ids: number[] | undefined, names: Map<number, string>): string =>
+    (ids ?? []).length === 0 ? "—" : (ids ?? []).map((id) => `${names.get(id) ?? "?"} (#${id})`).join(", ");
+
+  const formatTransformDetail = (t: MetabaseTransform, names: Map<number, string>): string => {
+    const stage = t.source?.query?.stages?.[0];
+    const lines = [
+      `## Transform #${t.id}: ${t.name}`,
+      "",
+      `- **Description:** ${t.description ?? "—"}`,
+      `- **Source:** ${t.source_type ?? t.source?.type ?? "unknown"}, database ${t.source?.query?.database ?? "?"}`,
+      `- **Target:** ${t.target?.type ?? "table"} \`${t.target?.schema ?? ""}${t.target?.schema ? "." : ""}${t.target?.name ?? "?"}\` (database ${t.target?.database ?? "?"})`,
+      `- **Tags:** ${formatTagList(t.tag_ids, names)}`,
+      `- **Last run:** ${formatRun(t.last_run)}${t.last_run?.message ? ` — ${t.last_run.message}` : ""}`,
+    ];
+    if (typeof stage?.native === "string") {
+      lines.push("", "### SQL", "", "```sql", stage.native, "```");
+      const tags = Object.values((stage["template-tags"] ?? {}) as Record<string, Record<string, unknown>>);
+      if (tags.length > 0) {
+        lines.push("", "### Template tags", "");
+        for (const tag of tags) {
+          const extra = tag["card-id"] !== undefined ? ` → card ${String(tag["card-id"])}` : "";
+          lines.push(`- \`${String(tag["name"])}\`: ${String(tag["type"])}${extra}`);
+        }
+      }
+    }
+    return lines.join("\n");
+  };
+
+  const formatJobDetail = (j: MetabaseTransformJob, names: Map<number, string>): string =>
+    [
+      `## Transform job #${j.id}: ${j.name}`,
+      "",
+      `- **Description:** ${j.description ?? "—"}`,
+      `- **Schedule:** \`${j.schedule}\`${j.built_in_type ? ` (built-in: ${j.built_in_type})` : ""}`,
+      `- **Tags:** ${formatTagList(j.tag_ids, names)}`,
+      `- **Last run:** ${formatRun(j.last_run)}${j.last_run?.message ? ` — ${j.last_run.message}` : ""}`,
+      `- **Next run:** ${j.next_run?.start_time ?? "—"}`,
+    ].join("\n");
+
+  // ---- Transforms ---------------------------------------------------------
+
+  server.registerTool(
+    "transforms_list",
+    {
+      description: "List transforms (SQL queries materialised into warehouse tables). Returns ID, name, target table, tags, and last run status as a Markdown table.",
+      inputSchema: {
+        name_filter: z.string().optional().describe("Optional case-insensitive substring to filter transform names"),
+        tag_id: z.number().int().positive().optional().describe("Only transforms carrying this transform tag ID"),
+      },
+    },
+    async ({ name_filter, tag_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const [transforms, names] = await Promise.all([client.listTransforms(), tagNameMap(client)]);
+        const lower = name_filter?.toLowerCase();
+        const filtered = transforms.filter(
+          (t) => (!lower || t.name.toLowerCase().includes(lower)) && (tag_id === undefined || (t.tag_ids ?? []).includes(tag_id)),
+        );
+        const header = "| ID | Name | Target | Tags | Last run |\n|----|------|--------|------|----------|";
+        const rows = filtered.map((t) => {
+          const target = `${t.target?.schema ? `${t.target.schema}.` : ""}${t.target?.name ?? "?"}`;
+          return `| ${t.id} | ${escapeMd(t.name)} | ${escapeMd(target)} | ${escapeMd(formatTagList(t.tag_ids, names))} | ${escapeMd(formatRun(t.last_run))} |`;
+        });
+        return transformTextResult(rows.length > 0 ? `${header}\n${rows.join("\n")}` : header);
+      } catch (err) {
+        return transformToolError("transforms_list", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transforms_get",
+    {
+      description: "Retrieve a transform: description, source database, full SQL, template tags, target table, tags, and last run (with error message if it failed).",
+      inputSchema: { transform_id: z.number().int().positive().describe("Transform ID") },
+    },
+    async ({ transform_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const [t, names] = await Promise.all([client.getTransform(transform_id), tagNameMap(client)]);
+        return transformTextResult(formatTransformDetail(t, names));
+      } catch (err) {
+        return transformToolError("transforms_get", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transforms_create",
+    {
+      description:
+        "Create a native SQL transform that writes its result into a warehouse table. The table is (re)created on each run — the first run happens only when a job with a matching tag fires or transforms_run is called. " +
+        "SQL may reference saved questions/models with {{#<card_id>-<slug>}}. Attach tag_ids to schedule it via a transform job.",
+      inputSchema: {
+        database_id: z.number().int().positive().describe("Source database ID the SQL runs against"),
+        sql: z.string().min(1).describe("Native SQL query"),
+        name: z.string().min(1).describe("Transform name"),
+        target_schema: z.string().min(1).describe("Schema for the output table (e.g. 'metabase')"),
+        target_table: z.string().min(1).describe("Output table name"),
+        target_database_id: z.number().int().positive().optional().describe("Database for the output table; defaults to database_id"),
+        description: z.string().optional().describe("Optional description"),
+        tag_ids: z.array(z.number().int().positive()).optional().describe("Transform tag IDs (see transform_tags_list); jobs run transforms by tag"),
+        collection_id: z.number().int().positive().optional().describe("Optional transforms collection ID"),
+      },
+    },
+    async ({ database_id, sql, name, target_schema, target_table, target_database_id, description, tag_ids, collection_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const created = await client.createTransform({
+          databaseId: database_id,
+          sql,
+          name,
+          targetSchema: target_schema,
+          targetTable: target_table,
+          targetDatabaseId: target_database_id,
+          description,
+          tagIds: tag_ids,
+          collectionId: collection_id,
+        });
+        const names = await tagNameMap(client);
+        return transformTextResult(`Transform created.\n\n${formatTransformDetail(created, names)}`);
+      } catch (err) {
+        return transformToolError("transforms_create", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transforms_update",
+    {
+      description:
+        "Update a transform. Only provided fields change. Passing sql replaces the native query (keeps the source database; existing template-tag configs are kept for tags still in the SQL). " +
+        "tag_ids replaces the whole tag list. Changing the target does not move or drop the old table.",
+      inputSchema: {
+        transform_id: z.number().int().positive().describe("Transform ID"),
+        name: z.string().min(1).optional().describe("New name"),
+        description: z.string().optional().describe("New description"),
+        sql: z.string().min(1).optional().describe("New native SQL"),
+        target_schema: z.string().min(1).optional().describe("New output schema"),
+        target_table: z.string().min(1).optional().describe("New output table name"),
+        tag_ids: z.array(z.number().int().positive()).optional().describe("Full replacement list of tag IDs ([] removes all tags)"),
+      },
+    },
+    async ({ transform_id, name, description, sql, target_schema, target_table, tag_ids }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const updated = await client.updateTransform(transform_id, {
+          name,
+          description,
+          sql,
+          targetSchema: target_schema,
+          targetTable: target_table,
+          tagIds: tag_ids,
+        });
+        const names = await tagNameMap(client);
+        return transformTextResult(`Transform updated.\n\n${formatTransformDetail(updated, names)}`);
+      } catch (err) {
+        return transformToolError("transforms_update", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transforms_delete",
+    {
+      description: "Delete a transform. By default the output table stays in the warehouse; set drop_target_table=true to drop it first.",
+      inputSchema: {
+        transform_id: z.number().int().positive().describe("Transform ID"),
+        drop_target_table: z.boolean().optional().describe("Also drop the transform's output table (default false)"),
+      },
+    },
+    async ({ transform_id, drop_target_table }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        if (drop_target_table) {
+          await client.deleteTransformTable(transform_id);
+        }
+        await client.deleteTransform(transform_id);
+        return transformTextResult(
+          `Transform ${transform_id} deleted${drop_target_table ? " and its output table dropped" : " (output table kept)"}.`,
+        );
+      } catch (err) {
+        return transformToolError("transforms_delete", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transforms_run",
+    {
+      description: "Start a manual run of one transform. The run is asynchronous — poll transform_runs_list with transform_id to see when it finishes and whether it failed.",
+      inputSchema: { transform_id: z.number().int().positive().describe("Transform ID") },
+    },
+    async ({ transform_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const result = await client.runTransform(transform_id);
+        const detail = result === undefined ? "" : `\n\nResponse: ${JSON.stringify(result)}`;
+        return transformTextResult(`Run of transform ${transform_id} started. Check progress with transform_runs_list.${detail}`);
+      } catch (err) {
+        return transformToolError("transforms_run", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_runs_list",
+    {
+      description: "List transform run history, newest first: run ID, transform, status, method (manual/cron), start/end time, and error message. Use it to find failed runs.",
+      inputSchema: {
+        transform_id: z.number().int().positive().optional().describe("Only runs of this transform"),
+        statuses: z.array(z.enum(RUN_STATUSES)).optional().describe("Only runs with these statuses, e.g. ['failed']"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max runs to return (default 25)"),
+      },
+    },
+    async ({ transform_id, statuses, limit }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const page = await client.listTransformRuns({
+          transformIds: transform_id !== undefined ? [transform_id] : undefined,
+          statuses,
+          limit: limit ?? 25,
+        });
+        const runs = page.data ?? [];
+        const header =
+          "| Run ID | Transform | Status | Method | Start | End | Message |\n" +
+          "|--------|-----------|--------|--------|-------|-----|---------|";
+        const rows = runs.map(
+          (r) =>
+            `| ${r.id} | ${escapeMd(`${r.transform_name ?? "?"} (#${r.transform_id})`)} | ${escapeMd(r.status)} | ${escapeMd(r.run_method)} | ${escapeMd(r.start_time ?? "—")} | ${escapeMd(r.end_time ?? "—")} | ${escapeMd(r.message ?? "—")} |`,
+        );
+        const footer = `\n\nShowing ${runs.length} of ${page.total ?? runs.length} runs.`;
+        return transformTextResult((rows.length > 0 ? `${header}\n${rows.join("\n")}` : header) + footer);
+      } catch (err) {
+        return transformToolError("transform_runs_list", err);
+      }
+    },
+  );
+
+  // ---- Transform jobs (cron) ----------------------------------------------
+
+  server.registerTool(
+    "transform_jobs_list",
+    {
+      description: "List transform jobs (cron schedules). Each job runs every transform carrying one of its tags. Returns ID, name, schedule, tags, last and next run.",
+    },
+    async () => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const [jobs, names] = await Promise.all([client.listTransformJobs(), tagNameMap(client)]);
+        const header =
+          "| ID | Name | Schedule | Tags | Last run | Next run |\n" +
+          "|----|------|----------|------|----------|----------|";
+        const rows = jobs.map(
+          (j) =>
+            `| ${j.id} | ${escapeMd(j.name)} | \`${escapeMd(j.schedule)}\` | ${escapeMd(formatTagList(j.tag_ids, names))} | ${escapeMd(formatRun(j.last_run))} | ${escapeMd(j.next_run?.start_time ?? "—")} |`,
+        );
+        return transformTextResult(rows.length > 0 ? `${header}\n${rows.join("\n")}` : header);
+      } catch (err) {
+        return transformToolError("transform_jobs_list", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_jobs_get",
+    {
+      description: "Retrieve a transform job: schedule, tags, last/next run, and the transforms it will run (matched by tag).",
+      inputSchema: { job_id: z.number().int().positive().describe("Transform job ID") },
+    },
+    async ({ job_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const [job, transforms, names] = await Promise.all([
+          client.getTransformJob(job_id),
+          client.listTransformJobTransforms(job_id),
+          tagNameMap(client),
+        ]);
+        const list =
+          transforms.length === 0
+            ? "_No transforms carry this job's tags — the job does nothing._"
+            : transforms.map((t) => `- #${t.id} ${t.name} → ${t.target?.schema ? `${t.target.schema}.` : ""}${t.target?.name ?? "?"}`).join("\n");
+        return transformTextResult(`${formatJobDetail(job, names)}\n\n### Transforms run by this job\n\n${list}`);
+      } catch (err) {
+        return transformToolError("transform_jobs_get", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_jobs_create",
+    {
+      description: "Create a transform job: a cron schedule that runs every transform carrying one of tag_ids.",
+      inputSchema: {
+        name: z.string().min(1).describe("Job name"),
+        schedule: cronSchema,
+        tag_ids: z.array(z.number().int().positive()).min(1).describe("Transform tag IDs whose transforms this job runs"),
+        description: z.string().optional().describe("Optional description"),
+      },
+    },
+    async ({ name, schedule, tag_ids, description }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const job = await client.createTransformJob({ name, schedule, tagIds: tag_ids, description });
+        const names = await tagNameMap(client);
+        return transformTextResult(`Transform job created.\n\n${formatJobDetail(job, names)}`);
+      } catch (err) {
+        return transformToolError("transform_jobs_create", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_jobs_update",
+    {
+      description: "Update a transform job's name, description, cron schedule, or tags. Only provided fields change; tag_ids replaces the whole list.",
+      inputSchema: {
+        job_id: z.number().int().positive().describe("Transform job ID"),
+        name: z.string().min(1).optional().describe("New name"),
+        description: z.string().optional().describe("New description"),
+        schedule: cronSchema.optional(),
+        tag_ids: z.array(z.number().int().positive()).optional().describe("Full replacement list of tag IDs"),
+      },
+    },
+    async ({ job_id, name, description, schedule, tag_ids }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const job = await client.updateTransformJob(job_id, { name, description, schedule, tagIds: tag_ids });
+        const names = await tagNameMap(client);
+        return transformTextResult(`Transform job updated.\n\n${formatJobDetail(job, names)}`);
+      } catch (err) {
+        return transformToolError("transform_jobs_update", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_jobs_delete",
+    {
+      description: "Delete a transform job (schedule). Transforms and tags are not affected.",
+      inputSchema: { job_id: z.number().int().positive().describe("Transform job ID") },
+    },
+    async ({ job_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        await client.deleteTransformJob(job_id);
+        return transformTextResult(`Transform job ${job_id} deleted.`);
+      } catch (err) {
+        return transformToolError("transform_jobs_delete", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_jobs_run",
+    {
+      description: "Run a transform job now (all transforms with its tags), outside its schedule. Asynchronous — check transform_runs_list.",
+      inputSchema: { job_id: z.number().int().positive().describe("Transform job ID") },
+    },
+    async ({ job_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const result = await client.runTransformJob(job_id);
+        const detail = result === undefined ? "" : `\n\nResponse: ${JSON.stringify(result)}`;
+        return transformTextResult(`Transform job ${job_id} started. Check progress with transform_runs_list.${detail}`);
+      } catch (err) {
+        return transformToolError("transform_jobs_run", err);
+      }
+    },
+  );
+
+  // ---- Transform tags -----------------------------------------------------
+
+  server.registerTool(
+    "transform_tags_list",
+    { description: "List transform tags. Tags link transforms to jobs: a job runs every transform that has one of its tags." },
+    async () => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const tags = await client.listTransformTags();
+        const header = "| ID | Name | Built-in |\n|----|------|----------|";
+        const rows = tags.map((t) => `| ${t.id} | ${escapeMd(t.name)} | ${escapeMd(t.built_in_type ?? "—")} |`);
+        return transformTextResult(rows.length > 0 ? `${header}\n${rows.join("\n")}` : header);
+      } catch (err) {
+        return transformToolError("transform_tags_list", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_tags_create",
+    {
+      description: "Create a transform tag.",
+      inputSchema: { name: z.string().min(1).describe("Tag name (must be unique)") },
+    },
+    async ({ name }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const tag = await client.createTransformTag(name);
+        return transformTextResult(`Transform tag created: #${tag.id} ${tag.name}`);
+      } catch (err) {
+        return transformToolError("transform_tags_create", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_tags_update",
+    {
+      description: "Rename a transform tag.",
+      inputSchema: {
+        tag_id: z.number().int().positive().describe("Transform tag ID"),
+        name: z.string().min(1).describe("New tag name"),
+      },
+    },
+    async ({ tag_id, name }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const tag = await client.updateTransformTag(tag_id, name);
+        return transformTextResult(`Transform tag updated: #${tag.id} ${tag.name}`);
+      } catch (err) {
+        return transformToolError("transform_tags_update", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "transform_tags_delete",
+    {
+      description: "Delete a transform tag. Transforms and jobs lose the tag, so a job may stop running transforms that were linked only by it.",
+      inputSchema: { tag_id: z.number().int().positive().describe("Transform tag ID") },
+    },
+    async ({ tag_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        await client.deleteTransformTag(tag_id);
+        return transformTextResult(`Transform tag ${tag_id} deleted.`);
+      } catch (err) {
+        return transformToolError("transform_tags_delete", err);
       }
     },
   );

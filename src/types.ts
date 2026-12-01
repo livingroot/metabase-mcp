@@ -375,3 +375,106 @@ export interface MetabaseQueryParameter {
   value: string;
   type?: string;
 }
+
+// ---------------------------------------------------------------------------
+// Transforms (Metabase v0.57+; /api/transform, /api/transform-job, /api/transform-tag)
+// ---------------------------------------------------------------------------
+
+/**
+ * MBQL 5 ("pMBQL") native query stored as a transform source.
+ * Transforms use the stages format, NOT the legacy dataset_query.native shape
+ * used by cards.
+ */
+export interface MetabaseTransformNativeQuery {
+  "lib/type": "mbql/query";
+  database: number;
+  stages: Array<{
+    "lib/type": string;
+    native?: string;
+    "template-tags"?: Record<string, unknown>;
+    [key: string]: unknown;
+  }>;
+  [key: string]: unknown;
+}
+
+export interface MetabaseTransformSource {
+  type: string; // "query" | "python"
+  query?: MetabaseTransformNativeQuery;
+  [key: string]: unknown;
+}
+
+export interface MetabaseTransformTarget {
+  type: string; // "table" | "table-incremental"
+  schema: string | null;
+  name: string;
+  database?: number;
+  [key: string]: unknown;
+}
+
+/** One execution of a transform — GET /api/transform/run, transform.last_run. */
+export interface MetabaseTransformRun {
+  id: number;
+  transform_id: number;
+  transform_name?: string;
+  status: string; // "started" | "succeeded" | "failed" | "timeout" | "canceling" | "canceled"
+  run_method: string; // "manual" | "cron"
+  start_time: string | null;
+  end_time: string | null;
+  message: string | null;
+}
+
+/** Paginated envelope returned by GET /api/transform/run. */
+export interface MetabaseTransformRunList {
+  data: MetabaseTransformRun[];
+  total: number;
+  limit: number | null;
+  offset: number | null;
+}
+
+export interface MetabaseTransform {
+  id: number;
+  name: string;
+  description: string | null;
+  source: MetabaseTransformSource;
+  source_type?: string; // "native" | "mbql" | "python"
+  target: MetabaseTransformTarget;
+  tag_ids: number[];
+  collection_id: number | null;
+  last_run: MetabaseTransformRun | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One execution of a transform job. */
+export interface MetabaseTransformJobRun {
+  id: number;
+  job_id: number;
+  status: string;
+  run_method: string;
+  start_time: string | null;
+  end_time: string | null;
+  message: string | null;
+}
+
+/** Scheduled job: runs every transform carrying one of its tag_ids on a Quartz cron. */
+export interface MetabaseTransformJob {
+  id: number;
+  name: string;
+  description: string | null;
+  schedule: string; // Quartz cron, 7 fields, e.g. "0 */10 * * * ? *"
+  ui_display_type: string | null; // "cron/raw" | "cron/builder"
+  tag_ids: number[];
+  built_in_type: string | null; // "hourly" | "daily" | "weekly" | "monthly" | null
+  last_run: MetabaseTransformJobRun | null;
+  next_run: { start_time: string } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MetabaseTransformTag {
+  id: number;
+  name: string;
+  built_in_type: string | null;
+  created_at?: string;
+  updated_at?: string;
+}

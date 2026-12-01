@@ -172,6 +172,19 @@ A successful response looks like:
 {"ok": true, "server": "metabase-mcp", "version": "0.1.0"}
 ```
 
+## Transforms & Jobs
+
+Tools for Metabase transforms (native SQL materialised into warehouse tables) and their cron jobs:
+
+| Group | Tools |
+|-------|-------|
+| Transforms | `transforms_list`, `transforms_get`, `transforms_create`, `transforms_update`, `transforms_delete` (optionally drops the output table), `transforms_run` |
+| Runs | `transform_runs_list` — history with status / transform filters and error messages |
+| Jobs (cron) | `transform_jobs_list`, `transform_jobs_get`, `transform_jobs_create`, `transform_jobs_update`, `transform_jobs_delete`, `transform_jobs_run` |
+| Tags | `transform_tags_list`, `transform_tags_create`, `transform_tags_update`, `transform_tags_delete` |
+
+A job runs every transform that carries one of its tags — tags are the only link between the two. Schedules use Metabase's Quartz cron format (7 fields, e.g. `0 */10 * * * ? *`). Only native SQL transforms can be created or edited; Python and incremental transforms are listed but not editable.
+
 ## Development
 
 ```bash
