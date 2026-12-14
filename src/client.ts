@@ -10,7 +10,7 @@
  * MetabaseClient:   HTTP client scoped to a single Metabase instance.
  */
 
-import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag, MetabaseTransform, MetabaseTransformNativeQuery, MetabaseTransformRunList, MetabaseTransformJob, MetabaseTransformTag, MetabaseResultColumn, MetabaseModelColumnUpdate } from "./types.js";
+import type { MetabaseUser, MetabaseDatabaseMetadata, MetabaseDatabaseListResponse, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseQueryParameter, MetabaseCardListItem, MetabaseCard, MetabaseDashboardListItem, MetabaseDashboard, MetabaseDashboardParameter, MetabaseDashboardTab, MetabaseDashcard, MetabaseParameterMapping, MetabaseTemplateTag, MetabaseTransform, MetabaseTransformNativeQuery, MetabaseTransformRunList, MetabaseTransformJob, MetabaseTransformTag, MetabaseResultColumn, MetabaseModelColumnUpdate, MetabaseCollection, MetabaseCollectionItem } from "./types.js";
 import { allowedWidgetTypes, defaultWidgetType } from "./widget-types.js";
 
 // ---------------------------------------------------------------------------
@@ -729,6 +729,7 @@ export class MetabaseClient {
     tagConfigs?: Record<string, TagConfig>,
     display?: string,
     cardType?: "question" | "model",
+    placement?: { collectionId?: number | null; dashboardId?: number },
   ): Promise<MetabaseCard> {
     const templateTags = buildTemplateTags(sql, tagTypes);
     if (tagConfigs) {
@@ -753,6 +754,8 @@ export class MetabaseClient {
     if (cardType !== undefined) {
       body["type"] = cardType;
     }
+    if (placement?.collectionId !== undefined) body["collection_id"] = placement.collectionId;
+    if (placement?.dashboardId !== undefined) body["dashboard_id"] = placement.dashboardId;
     return this.request<MetabaseCard>("/api/card", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -784,6 +787,10 @@ export class MetabaseClient {
       tagConfigs?: Record<string, TagConfig>;
       display?: string;
       visualizationSettings?: Record<string, unknown>;
+      /** Target collection; null = root collection ("Our analytics"). */
+      collectionId?: number | null;
+      /** Save the card inside a dashboard (dashboard question); null = detach. */
+      dashboardId?: number | null;
     },
   ): Promise<MetabaseCard> {
     // FIX-02: validate widget_type/field-type combinations up front so invalid
@@ -804,6 +811,8 @@ export class MetabaseClient {
     if (updates.visualizationSettings !== undefined) {
       body["visualization_settings"] = updates.visualizationSettings;
     }
+    if (updates.collectionId !== undefined) body["collection_id"] = updates.collectionId;
+    if (updates.dashboardId !== undefined) body["dashboard_id"] = updates.dashboardId;
     if (updates.sql !== undefined) {
       if (updates.databaseId === undefined) {
         throw new Error("updateCard: databaseId is required when updating sql");
@@ -1078,11 +1087,12 @@ export class MetabaseClient {
    *
    * Throws MetabaseApiError on non-2xx responses.
    */
-  async createDashboard(name: string, description?: string): Promise<MetabaseDashboard> {
+  async createDashboard(name: string, description?: string, collectionId?: number | null): Promise<MetabaseDashboard> {
     const body: Record<string, unknown> = { name, parameters: [] };
     if (description !== undefined) {
       body["description"] = description;
     }
+    if (collectionId !== undefined) body["collection_id"] = collectionId;
     return this.request<MetabaseDashboard>("/api/dashboard", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1114,6 +1124,7 @@ export class MetabaseClient {
       tabs?: MetabaseDashboardTab[];
       auto_apply_filters?: boolean;
       width?: string;
+      collectionId?: number | null;
     },
   ): Promise<MetabaseDashboard> {
     const body: Record<string, unknown> = {};
@@ -1123,11 +1134,55 @@ export class MetabaseClient {
     if (updates.tabs !== undefined) body["tabs"] = updates.tabs;
     if (updates.auto_apply_filters !== undefined) body["auto_apply_filters"] = updates.auto_apply_filters;
     if (updates.width !== undefined) body["width"] = updates.width;
+    if (updates.collectionId !== undefined) body["collection_id"] = updates.collectionId;
     return this.request<MetabaseDashboard>(`/api/dashboard/${dashboardId}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Collections (folders)
+  // -------------------------------------------------------------------------
+
+  /** GET /api/collection — all non-archived collections the key can see. */
+  async listCollections(): Promise<MetabaseCollection[]> {
+    return this.request<MetabaseCollection[]>("/api/collection");
+  }
+
+  /** GET /api/collection/:id ("root" for the root collection). */
+  async getCollection(collectionId: number | "root"): Promise<MetabaseCollection> {
+    return this.request<MetabaseCollection>(`/api/collection/${collectionId}`);
+  }
+
+  /** GET /api/collection/:id/items — returns the data array (v0.59 wraps it in {data}). */
+  async getCollectionItems(collectionId: number | "root"): Promise<MetabaseCollectionItem[]> {
+    const res = await this.request<{ data: MetabaseCollectionItem[] } | MetabaseCollectionItem[]>(
+      `/api/collection/${collectionId}/items`,
+    );
+    return Array.isArray(res) ? res : res.data ?? [];
+  }
+
+  /** POST /api/collection. parentId null/undefined = root. */
+  async createCollection(name: string, description?: string, parentId?: number | null): Promise<MetabaseCollection> {
+    const body: Record<string, unknown> = { name };
+    if (description !== undefined) body["description"] = description;
+    if (parentId !== undefined && parentId !== null) body["parent_id"] = parentId;
+    return this.request<MetabaseCollection>("/api/collection", this.jsonInit("POST", body));
+  }
+
+  /** PUT /api/collection/:id — rename, re-describe, move (parent_id null = root) or archive. */
+  async updateCollection(
+    collectionId: number,
+    updates: { name?: string; description?: string; parentId?: number | null; archived?: boolean },
+  ): Promise<MetabaseCollection> {
+    const body: Record<string, unknown> = {};
+    if (updates.name !== undefined) body["name"] = updates.name;
+    if (updates.description !== undefined) body["description"] = updates.description;
+    if (updates.parentId !== undefined) body["parent_id"] = updates.parentId;
+    if (updates.archived !== undefined) body["archived"] = updates.archived;
+    return this.request<MetabaseCollection>(`/api/collection/${collectionId}`, this.jsonInit("PUT", body));
   }
 
   /**

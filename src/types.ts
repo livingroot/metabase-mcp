@@ -178,6 +178,7 @@ export interface MetabaseDashboard {
   dashcards: MetabaseDashcard[];
   /** Tab definitions — present only when the dashboard has tabs. */
   tabs?: MetabaseDashboardTab[];
+  collection_id?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -569,4 +570,24 @@ export interface MetabaseModelColumnUpdate {
   field_id?: number | null;
   fk_target_field_id?: number | null;
   visibility_type?: "normal" | "details-only" | "hidden";
+}
+
+/** A Metabase collection (folder). GET /api/collection, /api/collection/:id. */
+export interface MetabaseCollection {
+  id: number | "root";
+  name: string;
+  description?: string | null;
+  location?: string;
+  parent_id?: number | null;
+  archived?: boolean;
+  personal_owner_id?: number | null;
+}
+
+/** One entry of GET /api/collection/:id/items. */
+export interface MetabaseCollectionItem {
+  id: number;
+  model: string; // "card" | "dataset" | "metric" | "dashboard" | "collection" | ...
+  name: string;
+  description?: string | null;
+  display?: string;
 }

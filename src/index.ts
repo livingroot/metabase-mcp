@@ -1241,12 +1241,28 @@ You are working with a Metabase instance via its REST API.
           .describe(
             "Full tag configuration for {{template_tag}} variables. Supersedes tag_types. Use for dimension tags: set type='dimension', field_id=<id> to create a working dashboard filter; widget_type is auto-detected from the field's type when omitted and validated against it before saving. Example: {\"sprint_name\": {\"type\": \"dimension\", \"field_id\": 12694}}",
           ),
+        collection_id: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .optional()
+          .describe("Collection (folder) ID to put it in; null = root collection ('Our analytics'). See collections_list."),
+        dashboard_id: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Save the card inside this dashboard (a 'dashboard question' that lives only in that dashboard) instead of a collection. Mutually exclusive with collection_id."),
       },
     },
-    async ({ database_id, sql, name, description, display, tag_types, tag_configs }) => {
+    async ({ database_id, sql, name, description, display, tag_types, tag_configs, collection_id, dashboard_id }) => {
       try {
+        if (collection_id !== undefined && dashboard_id !== undefined) {
+          throw new Error("pass either collection_id or dashboard_id, not both");
+        }
         const client = new MetabaseClient(credentials);
-        const created = await client.createCard(database_id, sql, name, description, tag_types, tag_configs, display);
+        const created = await client.createCard(database_id, sql, name, description, tag_types, tag_configs, display, undefined, { collectionId: collection_id, dashboardId: dashboard_id });
         return {
           content: [{ type: "text", text: `Card created successfully. Card ID: ${created.id}` }],
         };
@@ -1278,7 +1294,7 @@ You are working with a Metabase instance via its REST API.
   server.registerTool(
     "cards_update",
     {
-      description: "Update a saved question's name, description, or SQL. Only the provided fields are changed. Requires database_id when updating sql. Pass ref_card_id to copy template-tag types from another card (fixes broken filter types). Field Filter widget_type is auto-detected from the target field's type when omitted and validated against it before saving.",
+      description: "Update a saved question's name, description, SQL, or location (collection_id moves it to a folder, dashboard_id saves it inside a dashboard). Only the provided fields are changed. Requires database_id when updating sql. Pass ref_card_id to copy template-tag types from another card (fixes broken filter types). Field Filter widget_type is auto-detected from the target field's type when omitted and validated against it before saving.",
       inputSchema: {
         card_id: z
           .number()
@@ -1327,9 +1343,23 @@ You are working with a Metabase instance via its REST API.
           .describe(
             "Visualization settings object. For bar/line charts use graph.dimensions and graph.metrics to set axes. Example: {\"graph.dimensions\": [\"День\"], \"graph.metrics\": [\"Общая сумма\"]}",
           ),
+        collection_id: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .optional()
+          .describe("Collection (folder) ID to move the card to; null = root collection ('Our analytics'). See collections_list."),
+        dashboard_id: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .optional()
+          .describe("Move the card inside this dashboard (dashboard question). null = take it out of the dashboard (combine with collection_id to choose the folder)."),
       },
     },
-    async ({ card_id, name, description, sql, database_id, ref_card_id, tag_types, tag_configs, display, visualization_settings }) => {
+    async ({ card_id, name, description, sql, database_id, ref_card_id, tag_types, tag_configs, display, visualization_settings, collection_id, dashboard_id }) => {
       // Pitfall 3: dataset_query.database is mandatory when changing SQL
       if (sql !== undefined && database_id === undefined) {
         return {
@@ -1344,7 +1374,7 @@ You are working with a Metabase instance via its REST API.
       }
       try {
         const client = new MetabaseClient(credentials);
-        await client.updateCard(card_id, { name, description, sql, databaseId: database_id, refCardId: ref_card_id, tagTypes: tag_types, tagConfigs: tag_configs, display, visualizationSettings: visualization_settings });
+        await client.updateCard(card_id, { name, description, sql, databaseId: database_id, refCardId: ref_card_id, tagTypes: tag_types, tagConfigs: tag_configs, display, visualizationSettings: visualization_settings, collectionId: collection_id, dashboardId: dashboard_id });
         return {
           content: [{ type: "text", text: "Card updated successfully." }],
         };
@@ -1413,6 +1443,118 @@ You are working with a Metabase instance via its REST API.
   // T-5-02: error messages never include METABASE_API_KEY or raw URL
   // T-5-05: escapeMd() applied to all name/description cells
   // D-12: per-handler MetabaseClient instantiation
+
+  // -------------------------------------------------------------------------
+  // Collections (folders) for cards, models and dashboards
+  // -------------------------------------------------------------------------
+  const collectionRef = z
+    .union([z.number().int().positive(), z.literal("root")])
+    .describe("Collection ID, or 'root' for the root collection ('Our analytics')");
+
+  server.registerTool(
+    "collections_list",
+    {
+      description: "List collections (folders) as a Markdown table: ID, name, parent ID, location path. Use the ID as collection_id in cards_create/update, dashboards_create/update and collections_create.",
+      inputSchema: {
+        name_filter: z.string().optional().describe("Optional case-insensitive substring to filter collection names"),
+      },
+    },
+    async ({ name_filter }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        let cols = (await client.listCollections()).filter((c) => !c.archived && c.personal_owner_id == null);
+        if (name_filter) {
+          const lower = name_filter.toLowerCase();
+          cols = cols.filter((c) => c.name.toLowerCase().includes(lower));
+        }
+        const header = "| ID | Name | Parent ID | Location |\n|----|------|-----------|----------|";
+        const rows = cols.map(
+          (c) => `| ${c.id} | ${escapeMd(c.name)} | ${c.parent_id ?? (c.id === "root" ? "—" : "root")} | ${escapeMd(c.location ?? "—")} |`,
+        );
+        return { content: [{ type: "text", text: rows.length > 0 ? `${header}\n${rows.join("\n")}` : header }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `collections_list error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "collections_get",
+    {
+      description: "Show a collection (folder) and its contents: sub-collections, cards (questions), models and dashboards.",
+      inputSchema: { collection_id: collectionRef },
+    },
+    async ({ collection_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const [col, items] = await Promise.all([
+          client.getCollection(collection_id),
+          client.getCollectionItems(collection_id),
+        ]);
+        const header = "| Type | ID | Name | Display |\n|------|----|------|---------|";
+        const rows = items.map(
+          (i) => `| ${escapeMd(i.model)} | ${i.id} | ${escapeMd(i.name)} | ${escapeMd(i.display ?? "—")} |`,
+        );
+        const text = [
+          `**Collection ${col.id}: ${escapeMd(col.name)}**`,
+          col.description ? `Description: ${escapeMd(col.description)}` : "",
+          "",
+          rows.length > 0 ? `${header}\n${rows.join("\n")}` : "(empty)",
+        ].join("\n");
+        return { content: [{ type: "text", text }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `collections_get error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "collections_create",
+    {
+      description: "Create a collection (folder). Omit parent_id to create it at the root. Returns the new collection ID.",
+      inputSchema: {
+        name: z.string().min(1).describe("Collection name"),
+        description: z.string().optional().describe("Optional description"),
+        parent_id: z.number().int().positive().optional().describe("Parent collection ID; omit for root"),
+      },
+    },
+    async ({ name, description, parent_id }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        const created = await client.createCollection(name, description, parent_id);
+        return { content: [{ type: "text", text: `Collection created successfully. Collection ID: ${created.id}` }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `collections_create error: ${msg}` }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "collections_update",
+    {
+      description: "Rename, re-describe, move (parent_id; null = root) or archive a collection. Archiving moves it and its contents to Trash.",
+      inputSchema: {
+        collection_id: z.number().int().positive().describe("Collection ID to update"),
+        name: z.string().min(1).optional().describe("New name"),
+        description: z.string().optional().describe("New description"),
+        parent_id: z.number().int().positive().nullable().optional().describe("New parent collection ID; null = move to root"),
+        archived: z.boolean().optional().describe("true = move to Trash, false = restore"),
+      },
+    },
+    async ({ collection_id, name, description, parent_id, archived }) => {
+      try {
+        const client = new MetabaseClient(credentials);
+        await client.updateCollection(collection_id, { name, description, parentId: parent_id, archived });
+        return { content: [{ type: "text", text: "Collection updated successfully." }] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { isError: true, content: [{ type: "text", text: `collections_update error: ${msg}` }] };
+      }
+    },
+  );
 
   server.registerTool(
     "dashboards_list",
@@ -1602,12 +1744,19 @@ You are working with a Metabase instance via its REST API.
       inputSchema: {
         name: z.string().min(1).describe("Display name for the dashboard"),
         description: z.string().optional().describe("Optional dashboard description"),
+        collection_id: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .optional()
+          .describe("Collection (folder) ID to put it in; null = root collection ('Our analytics'). See collections_list."),
       },
     },
-    async ({ name, description }) => {
+    async ({ name, description, collection_id }) => {
       try {
         const client = new MetabaseClient(credentials);
-        const created = await client.createDashboard(name, description);
+        const created = await client.createDashboard(name, description, collection_id);
         return {
           content: [{ type: "text", text: `Dashboard created successfully. Dashboard ID: ${created.id}` }],
         };
@@ -1647,9 +1796,16 @@ You are working with a Metabase instance via its REST API.
         description: z.string().optional().describe("New description"),
         auto_apply_filters: z.boolean().optional().describe("When true, filters are applied automatically as the user types. When false, a button must be clicked to apply."),
         width: z.enum(["full", "fixed"]).optional().describe("Dashboard layout width: 'full' stretches to the browser viewport; 'fixed' uses a fixed-width container."),
+        collection_id: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .optional()
+          .describe("Collection (folder) ID to move the dashboard to; null = root collection ('Our analytics'). See collections_list."),
       },
     },
-    async ({ dashboard_id, name, description, auto_apply_filters, width }) => {
+    async ({ dashboard_id, name, description, auto_apply_filters, width, collection_id }) => {
       try {
         const client = new MetabaseClient(credentials);
         const current = await client.getDashboard(dashboard_id);
@@ -1660,6 +1816,7 @@ You are working with a Metabase instance via its REST API.
           tabs: current.tabs,
           auto_apply_filters,
           width,
+          collectionId: collection_id,
         });
         return {
           content: [{ type: "text", text: "Dashboard updated successfully." }],
