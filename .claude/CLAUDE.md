@@ -11,7 +11,7 @@ A TypeScript/Node.js MCP (Model Context Protocol) server that wraps the Metabase
 
 - **Tech stack**: TypeScript + Node.js — MCP TypeScript SDK (`@modelcontextprotocol/sdk`)
 - **Metabase version**: v0.59.x — must not use APIs introduced after this version
-- **Auth**: API key only (`METABASE_API_KEY` env var + `METABASE_URL` env var)
+- **Auth**: API key (`METABASE_API_KEY` + `METABASE_URL`; stdio and HTTP). In HTTP mode the OAuth form also accepts Metabase email + password: the server calls `POST /api/session` and hands out `mbs_<session id>` as the access token, sent as `X-Metabase-Session` so each user acts with their own permissions. Passwords are never stored.
 - **Testing**: Local Docker Metabase instance for integration testing
 
 
@@ -43,7 +43,7 @@ A TypeScript/Node.js MCP (Model Context Protocol) server that wraps the Metabase
 | `got` HTTP client | Extra dependency, no advantage over native fetch for this use case. |
 | esbuild/rollup bundler | Overkill for a stdio server process. tsc output is fine. |
 | `console.log()` for logging | **Critical:** stdout is the JSON-RPC protocol channel in stdio transport. Any `console.log` corrupts the stream and breaks the client. Use `console.error()` exclusively. |
-| Session token auth (`X-Metabase-Session`) | Tokens expire, require re-auth state management. API keys are stateless and preferred for agent use. |
+| Session token auth in stdio mode | Tokens expire; stdio has no re-auth flow. Session auth is only for HTTP/OAuth, where an expired session returns 401 and the client re-authorizes. |
 | OpenAPI codegen for Metabase types | No official OpenAPI spec exists for Metabase. Hand-write TypeScript interfaces scoped to the endpoints actually used. |
 
 ## Metabase API Key Auth — Implementation Notes

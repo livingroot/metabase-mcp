@@ -359,6 +359,40 @@ export interface MetabaseClientOptions {
   baseUrl?: string;
   /** Metabase API key created in Admin > Settings > Authentication > API Keys. */
   apiKey?: string;
+  /**
+   * Metabase session token (from POST /api/session). When set, it is sent as
+   * X-Metabase-Session instead of X-Api-Key, so requests run as that user.
+   */
+  sessionToken?: string;
+}
+
+/**
+ * Log in to Metabase with username + password via POST /api/session and
+ * return the session token. The password is never stored.
+ * Throws MetabaseApiError on bad credentials (message never includes the password).
+ */
+export async function createMetabaseSession(
+  username: string,
+  password: string,
+  baseUrlOpt?: string,
+): Promise<string> {
+  const baseUrl = (baseUrlOpt ?? process.env["METABASE_URL"] ?? "").replace(/\/$/, "");
+  if (!baseUrl) {
+    throw new Error("createMetabaseSession: METABASE_URL is required");
+  }
+  const response = await fetch(`${baseUrl}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!response.ok) {
+    throw new MetabaseApiError(`Metabase login failed (HTTP ${response.status})`, response.status);
+  }
+  const data = (await response.json()) as { id?: string };
+  if (!data.id) {
+    throw new MetabaseApiError("Metabase login returned no session id", 500);
+  }
+  return data.id;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,25 +412,28 @@ export interface MetabaseClientOptions {
  */
 export class MetabaseClient {
   private readonly baseUrl: string;
-  private readonly apiKey: string;
+  private readonly authHeader: Record<string, string>;
 
   constructor(options: MetabaseClientOptions) {
     const baseUrl = options.baseUrl ?? process.env["METABASE_URL"];
-    const apiKey = options.apiKey ?? process.env["METABASE_API_KEY"];
+    const sessionToken = options.sessionToken;
+    const apiKey = sessionToken ? undefined : (options.apiKey ?? process.env["METABASE_API_KEY"]);
 
     if (!baseUrl) {
       throw new Error(
         "MetabaseClient: METABASE_URL is required (pass options.baseUrl or set the METABASE_URL env var)",
       );
     }
-    if (!apiKey) {
+    if (!apiKey && !sessionToken) {
       throw new Error(
-        "MetabaseClient: METABASE_API_KEY is required (pass options.apiKey or set the METABASE_API_KEY env var)",
+        "MetabaseClient: METABASE_API_KEY is required (pass options.apiKey / options.sessionToken or set the METABASE_API_KEY env var)",
       );
     }
 
     this.baseUrl = baseUrl.replace(/\/$/, ""); // strip trailing slash
-    this.apiKey = apiKey;
+    this.authHeader = sessionToken
+      ? { "X-Metabase-Session": sessionToken }
+      : { "X-Api-Key": apiKey as string };
   }
 
   // -------------------------------------------------------------------------
@@ -413,7 +450,7 @@ export class MetabaseClient {
     const url = `${this.baseUrl}${path}`;
 
     const mergedHeaders: Record<string, string> = {
-      "X-Api-Key": this.apiKey,
+      ...this.authHeader,
       Accept: "application/json",
       // Allow callers to override Content-Type etc.
       ...(init.headers as Record<string, string> | undefined),
@@ -920,7 +957,7 @@ export class MetabaseClient {
     const response = await fetch(url, {
       method: "DELETE",
       headers: {
-        "X-Api-Key": this.apiKey,
+        ...this.authHeader,
       },
     });
 
@@ -1232,7 +1269,7 @@ export class MetabaseClient {
     const response = await fetch(url, {
       method: "DELETE",
       headers: {
-        "X-Api-Key": this.apiKey,
+        ...this.authHeader,
       },
     });
 
@@ -1527,7 +1564,7 @@ export class MetabaseClient {
     const response = await fetch(url, {
       method: "POST",
       headers: {
-        "X-Api-Key": this.apiKey,
+        ...this.authHeader,
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body,

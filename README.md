@@ -116,7 +116,7 @@ curl -s -X POST http://localhost:4000/mcp \
 | `METABASE_URL` | Yes | Base URL of your Metabase instance (shared for all sessions) |
 | `PORT` | No | Port to listen on (default: `4000`) |
 | `HOST` | No | Host to bind to (default: `0.0.0.0`) |
-| `METABASE_API_KEY` | — | **Not used in HTTP mode.** Each client passes `Authorization: Bearer <key>`. |
+| `METABASE_API_KEY` | — | **Not used in HTTP mode.** Each client passes `Authorization: Bearer <key>`, or signs in through the OAuth form with their Metabase email + password (per-user session, `mbs_…` token, valid ~14 days). |
 
 > **API Key Permissions:** The API key must belong to a Metabase group with sufficient permissions for the operations you need. For full agent access (read schema, execute queries, create/edit cards and dashboards), the key's group should have access to all relevant databases and admin capabilities. A key with only basic viewer permissions will return 403 errors on write operations.
 

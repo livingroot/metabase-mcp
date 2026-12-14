@@ -17,7 +17,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
-import { MetabaseClient, MetabaseApiError, cardTemplateTags, dimensionFieldId, type MetabaseClientOptions } from "./client.js";
+import { MetabaseClient, MetabaseApiError, createMetabaseSession, cardTemplateTags, dimensionFieldId, type MetabaseClientOptions } from "./client.js";
 import { WIDGET_TYPE_MATRIX_DOC } from "./widget-types.js";
 import type { MetabaseDashboardParameter, MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob, MetabaseResultColumn } from "./types.js";
 
@@ -3226,7 +3226,13 @@ You are working with a Metabase instance via its REST API.
 // OAuth Authorization Code store (in-memory, single-process)
 // ---------------------------------------------------------------------------
 
+/** Prefix marking an OAuth access token that carries a Metabase session id (vs. an API key). */
+const SESSION_TOKEN_PREFIX = "mbs_";
+/** Metabase default MAX_SESSION_AGE is 14 days. */
+const SESSION_TTL_SECONDS = 14 * 24 * 60 * 60;
+
 interface AuthCode {
+  /** Access token to hand out: API key, or SESSION_TOKEN_PREFIX + session id. */
   apiKey: string;
   codeChallenge: string;
   codeChallengeMethod: string;
@@ -3313,35 +3319,47 @@ async function startHttpServer(port: number, host: string): Promise<void> {
 
     // Authorization endpoint — GET: show API key form; POST: issue code
     if (pathname === "/authorize") {
-      if (req.method === "GET") {
-        const q = parsedUrl.searchParams;
-        const html = `<!DOCTYPE html>
+      const renderForm = (q: URLSearchParams, error?: string): string => {
+        const errorHtml = error ? `<p class="err">${escHtml(error)}</p>` : "";
+        const hidden = (name: string, fallback = "") =>
+          `<input type="hidden" name="${name}" value="${escHtml(q.get(name) ?? fallback)}">`;
+        return `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Metabase MCP — Authorize</title>
 <style>body{font-family:system-ui,sans-serif;max-width:420px;margin:80px auto;padding:0 20px}
 input{width:100%;padding:8px;margin:8px 0;box-sizing:border-box;font-size:14px}
 button{padding:10px 20px;background:#509ee3;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px}
-button:hover{background:#2d7fe3}.hint{color:#666;font-size:13px;margin-top:8px}</style>
+button:hover{background:#2d7fe3}.hint{color:#666;font-size:13px;margin-top:8px}.err{color:#c62828}</style>
 </head>
 <body>
 <h2>Metabase MCP</h2>
-<p>Enter your <strong>Metabase API key</strong> to authorize Claude.</p>
+<p>Sign in with your <strong>Metabase</strong> account to authorize Claude.</p>
 <form method="POST" action="/authorize">
-  <input type="hidden" name="state" value="${escHtml(q.get("state") ?? "")}">
-  <input type="hidden" name="client_id" value="${escHtml(q.get("client_id") ?? "")}">
-  <input type="hidden" name="redirect_uri" value="${escHtml(q.get("redirect_uri") ?? "")}">
-  <input type="hidden" name="code_challenge" value="${escHtml(q.get("code_challenge") ?? "")}">
-  <input type="hidden" name="code_challenge_method" value="${escHtml(q.get("code_challenge_method") ?? "S256")}">
-  <label>Metabase API Key<br>
-    <input type="password" name="api_key" placeholder="mb_..." required autofocus>
+  ${hidden("state")}
+  ${hidden("client_id")}
+  ${hidden("redirect_uri")}
+  ${hidden("code_challenge")}
+  ${hidden("code_challenge_method", "S256")}
+  ${errorHtml}
+  <label>Email<br>
+    <input type="text" name="username" autocomplete="username" value="${escHtml(q.get("username") ?? "")}" autofocus>
   </label>
-  <br><br>
+  <label>Password<br>
+    <input type="password" name="password" autocomplete="current-password">
+  </label>
+  <details><summary class="hint">Use an API key instead</summary>
+    <input type="password" name="api_key" placeholder="mb_...">
+    <p class="hint">Admin → Settings → Authentication → API Keys</p>
+  </details>
+  <br>
   <button type="submit">Authorize</button>
 </form>
-<p class="hint">Create one in Metabase: Admin → Settings → Authentication → API Keys</p>
 </body></html>`;
+      };
+
+      if (req.method === "GET") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(html);
+        res.end(renderForm(parsedUrl.searchParams));
         return;
       }
 
@@ -3349,20 +3367,48 @@ button:hover{background:#2d7fe3}.hint{color:#666;font-size:13px;margin-top:8px}<
         const raw = await readBody(req) as string;
         const params = new URLSearchParams(typeof raw === "string" ? raw : "");
         const apiKey = params.get("api_key")?.trim();
+        const username = params.get("username")?.trim();
+        const password = params.get("password") ?? "";
         const redirectUri = params.get("redirect_uri");
         const state = params.get("state");
         const codeChallenge = params.get("code_challenge");
         const codeChallengeMethod = params.get("code_challenge_method") ?? "S256";
 
-        if (!apiKey || !redirectUri) {
+        if (!redirectUri) {
           res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("Missing api_key or redirect_uri");
+          res.end("Missing redirect_uri");
+          return;
+        }
+
+        // Never echo the password back into the form.
+        params.delete("password");
+        params.delete("api_key");
+
+        let accessToken: string;
+        if (apiKey) {
+          accessToken = apiKey;
+        } else if (username && password) {
+          try {
+            const sessionId = await createMetabaseSession(username, password);
+            accessToken = SESSION_TOKEN_PREFIX + sessionId;
+          } catch (err) {
+            const status = err instanceof MetabaseApiError ? err.status : 0;
+            const msg = status === 400 || status === 401
+              ? "Invalid email or password."
+              : "Could not reach Metabase. Try again later.";
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(renderForm(params, msg));
+            return;
+          }
+        } else {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(renderForm(params, "Enter email and password (or an API key)."));
           return;
         }
 
         const code = randomUUID();
         authCodes.set(code, {
-          apiKey,
+          apiKey: accessToken,
           codeChallenge: codeChallenge ?? "",
           codeChallengeMethod,
           redirectUri,
@@ -3412,7 +3458,8 @@ button:hover{background:#2d7fe3}.hint{color:#666;font-size:13px;margin-top:8px}<
 
       authCodes.delete(code); // single-use
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ access_token: stored.apiKey, token_type: "Bearer", expires_in: 86400 }));
+      const expiresIn = stored.apiKey.startsWith(SESSION_TOKEN_PREFIX) ? SESSION_TTL_SECONDS : 86400;
+      res.end(JSON.stringify({ access_token: stored.apiKey, token_type: "Bearer", expires_in: expiresIn }));
       return;
     }
 
@@ -3448,7 +3495,30 @@ button:hover{background:#2d7fe3}.hint{color:#666;font-size:13px;margin-top:8px}<
         onsessionclosed: (id) => { transports.delete(id); },
       });
 
-      const mcpServer = createServer({ apiKey });
+      // Bearer token is either a Metabase API key or SESSION_TOKEN_PREFIX + session id
+      // (per-user login). For sessions, verify it is still alive so an expired
+      // session triggers re-authorization in the client instead of tool errors.
+      let credentials: MetabaseClientOptions;
+      if (apiKey.startsWith(SESSION_TOKEN_PREFIX)) {
+        credentials = { sessionToken: apiKey.slice(SESSION_TOKEN_PREFIX.length) };
+        try {
+          await new MetabaseClient(credentials).getUser();
+        } catch (err) {
+          if (err instanceof MetabaseApiError && err.status === 401) {
+            res.writeHead(401, {
+              "Content-Type": "application/json",
+              "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+            });
+            res.end(JSON.stringify({ error: "invalid_token", error_description: "Metabase session expired. Sign in again." }));
+            return;
+          }
+          // Other errors (Metabase down etc.) surface later as tool errors.
+        }
+      } else {
+        credentials = { apiKey };
+      }
+
+      const mcpServer = createServer(credentials);
       await mcpServer.connect(transport);
 
       const body = await readBody(req);
