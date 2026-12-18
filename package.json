@@ -19,6 +19,7 @@
     "test:unit": "vitest run",
     "test:integration": "INTEGRATION=true vitest --config vitest.integration.ts run",
     "test:dashboard-bugs": "INTEGRATION=true vitest --config vitest.dashboard-bugs.ts run",
+    "test:mbql-integration": "MBQL_INTEGRATION=true vitest --config vitest.mbql-integration.ts run",
     "test:all": "npm run test:unit && npm run test:integration",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",

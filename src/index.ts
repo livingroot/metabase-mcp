@@ -19,6 +19,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import { MetabaseClient, MetabaseApiError, createMetabaseSession, cardTemplateTags, dimensionFieldId, type MetabaseClientOptions } from "./client.js";
 import { WIDGET_TYPE_MATRIX_DOC } from "./widget-types.js";
+import { registerMbqlTools, MBQL_INSTRUCTIONS } from "./mbql/server.js";
 import type { MetabaseDashboardParameter, MetabaseDatabase, MetabaseDatabaseMetadata, MetabaseTableQueryMetadata, MetabaseField, MetabaseFieldValues, MetabaseDatasetResponse, MetabaseCard, MetabaseTransform, MetabaseTransformJob, MetabaseResultColumn } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -540,6 +541,8 @@ You are working with a Metabase instance via its REST API.
 
 - If a card update fails with a 400, inspect the "errors" field in the response — it usually names the exact parameter that is malformed.
 - Metabase v0.59 does not support OpenAPI; do not attempt to fetch a schema spec.
+
+${MBQL_INSTRUCTIONS}
 `.trim(),
     },
   );
@@ -3215,6 +3218,10 @@ You are working with a Metabase instance via its REST API.
     },
   );
 
+
+  // Query-builder (MBQL) tools: same credentials, so they work for users
+  // whose Metabase group has query-builder rights but no native SQL.
+  registerMbqlTools(server, credentials);
   return server;
 }
 

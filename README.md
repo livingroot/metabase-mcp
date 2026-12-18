@@ -232,3 +232,22 @@ All MCP server logging goes to **stderr** exclusively. `stdout` is reserved for 
 ## Metabase Version
 
 This server targets **Metabase v0.59.x**. APIs introduced after this version are not used.
+
+## Query-builder tools (`mbql_*`)
+
+Alongside the SQL tools the server has four tools that query through the query builder (MBQL) instead of SQL. They use the same credentials as every other tool (API key, or the user's own session in HTTP mode), so Metabase decides per user what works: a user whose group has "query builder only" rights gets permission errors from the SQL tools, while the `mbql_*` tools work.
+
+| Tool | Metabase API |
+|------|--------------|
+| `mbql_describe_schema` — no args: allowed databases; `database_id` (+ `table_name`): tables, fields, types, IDs, FKs | `GET /api/database`, `GET /api/database/:id/metadata` |
+| `mbql_run_query` — query in the tool's JSON format, `max_rows` → columns, rows, `truncated` | `POST /api/dataset` |
+| `mbql_save_query` — same + `name`, `display`, `collection_id` → `card_id`, link | `POST /api/card` (never retried) |
+| `mbql_run_saved_query` — `card_id`, parameters, `max_rows` | `GET /api/card/:id`, `POST /api/card/:id/query` |
+
+The agent sends names, not IDs (`table`, `joins`, `filters`, `aggregations`, `group_by`, `having`, `order_by`, `expressions`, `source_card`, `limit`); the tool resolves them and builds legacy MBQL (`type: "query"`). SQL, window functions, UNION and CTE are answered with `unsupported_feature`. Errors are `{error: {code, message, hint, path}}`.
+
+Tool-side checks: only `type: query`; optional database and collection allowlists (unset = Metabase permissions decide); row ceiling with automatic limit; request timeout; endpoint whitelist (no PUT/DELETE/admin); retries only for network errors and 5xx; the key is redacted from responses and the audit log (JSON lines: time, operation, MBQL, rows, status). Configuration: see `.env.example`.
+
+Metabase-side setup for SQL-less users (done by the admin): a group; "query builder only" on the needed tables, no access elsewhere (also check **All Users**, whose rights add up with the group's); write access to one collection.
+
+Tests: `test/mbql.translate.test.ts` (JSON → MBQL), `test/mbql.server.test.ts` (mocked Metabase), and the live acceptance run `METABASE_URL=… npm run test:mbql-integration` (needs an admin login; temporarily revokes All Users' access to the Sample Database and restores it).
